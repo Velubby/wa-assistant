@@ -1,0 +1,2086 @@
+// WhatsApp anti-delete bot
+// Copyright 2026 Velubby
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use axum::{extract::State, response::Json, routing::get, serve, Router};
+use serde::Serialize;
+use tokio::sync::{Mutex, RwLock};
+use tracing::{debug, error, info, warn};
+use whatsapp_rust::download::{DownloadLimits, DownloadParams};
+use whatsapp_rust::pair_code::PairCodeOptions;
+use whatsapp_rust::prelude::*;
+use whatsapp_rust::send::RevokeType;
+use whatsapp_rust::upload::UploadOptions;
+use whatsapp_rust::wacore::download::MediaType;
+use whatsapp_rust::wacore_binary::JidExt;
+
+#[derive(Clone)]
+struct AppState {
+    message_cache: Arc<Mutex<MessageCache>>,
+    anti_delete_enabled: Arc<RwLock<bool>>,
+    target_jid: Option<Jid>,
+    started_at: Arc<Instant>,
+    /// Counters for the lightweight stats feature.
+    stats: Arc<Mutex<Stats>>,
+    /// Separate, much smaller cache for status@broadcast updates.
+    status_cache: Arc<Mutex<MessageCache>>,
+    /// True when OWNER_JID is set, i.e. !antidelete and !rvo are restricted.
+    commands_restricted: bool,
+}
+
+#[derive(Default)]
+struct Stats {
+    captured: u64,
+    recovered: u64,
+    media_recovered: u64,
+    revoked_ignored_self: u64,
+    revoke_misses: u64,
+    statuses_captured: u64,
+    statuses_recovered: u64,
+    /// Commands skipped because they came from the offline backlog.
+    commands_skipped: u64,
+    /// Commands rejected because the sender is not an owner.
+    commands_denied: u64,
+    /// Revoke notifications skipped as duplicates.
+    duplicates_ignored: u64,
+    /// Message edits found in the cache and refreshed.
+    edits_captured: u64,
+    /// Edit notifications successfully sent.
+    edits_recovered: u64,
+    /// Edits for a parent that was no longer in the cache.
+    edits_missed: u64,
+    /// Public commands ignored because their per-sender cooldown was active.
+    commands_cooldown: u64,
+    /// Backlog revokes forwarded / skipped by the flood guard.
+    backlog_forwarded: u64,
+    backlog_skipped: u64,
+    /// Send failures while relaying anti-delete notifications.
+    send_failures: u64,
+    /// Whether the "backlog cap reached" notice was already sent.
+    backlog_notice_sent: bool,
+}
+
+struct MessageCache {
+    messages: HashMap<String, CachedMessage>,
+    /// Insertion order used for eviction. Existing ids are moved to the back.
+    order: VecDeque<String>,
+    /// 0 = no cap (grows for the lifetime of the process).
+    max_size: usize,
+    /// None = entries never expire by age.
+    ttl: Option<Duration>,
+}
+
+#[derive(Clone)]
+struct CachedMessage {
+    id: String,
+    from: Jid,
+    sender: Jid,
+    sender_name: String,
+    body: String,
+    msg_type: String,
+    message: Arc<wa::Message>,
+    timestamp: u64,
+    cached_at: u64,
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    status: String,
+    version: String,
+    uptime_secs: u64,
+    cached_messages: usize,
+    cache_max: usize,
+    cache_ttl_days: u64,
+    status_cached: usize,
+    anti_delete_enabled: bool,
+    /// Resident set size in megabytes (physical RAM held by this process).
+    rss_mb: f64,
+    captured: u64,
+    recovered: u64,
+    media_recovered: u64,
+    revoked_ignored_self: u64,
+    revoke_misses: u64,
+    statuses_captured: u64,
+    statuses_recovered: u64,
+    commands_restricted: bool,
+    commands_skipped: u64,
+    commands_denied: u64,
+    commands_cooldown: u64,
+    duplicates_ignored: u64,
+    edits_captured: u64,
+    edits_recovered: u64,
+    edits_missed: u64,
+    backlog_forwarded: u64,
+    backlog_skipped: u64,
+    send_failures: u64,
+}
+
+/// Samples this process's resident memory without an external command.
+fn rss_mb() -> f64 {
+    let pid = sysinfo::Pid::from_u32(std::process::id());
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), false);
+    sys.process(pid)
+        .map(|p| p.memory() as f64 / 1024.0 / 1024.0)
+        .unwrap_or(0.0)
+}
+
+impl MessageCache {
+    fn new(max_size: usize, ttl: Option<Duration>) -> Self {
+        Self {
+            messages: HashMap::new(),
+            order: VecDeque::new(),
+            max_size,
+            ttl,
+        }
+    }
+
+    fn is_expired(ttl: &Option<Duration>, cached_at: u64, now: u64) -> bool {
+        match ttl {
+            Some(ttl) => now.saturating_sub(cached_at) >= ttl.as_secs(),
+            None => false,
+        }
+    }
+
+    fn purge_expired(&mut self, now: u64) {
+        if self.ttl.is_none() {
+            return;
+        }
+        let ttl = &self.ttl;
+        self.messages
+            .retain(|_, v| !Self::is_expired(ttl, v.cached_at, now));
+        self.order.retain(|k| self.messages.contains_key(k));
+    }
+
+    fn insert(&mut self, msg: CachedMessage) {
+        let now = current_timestamp();
+        self.purge_expired(now);
+
+        let id = msg.id.clone();
+        if self.messages.remove(&id).is_some() {
+            self.order.retain(|k| k != &id);
+        }
+
+        // Evict only when a finite cap is configured (max_size == 0 means unlimited).
+        if self.max_size > 0 {
+            while self.messages.len() >= self.max_size {
+                match self.order.pop_front() {
+                    Some(oldest) => {
+                        self.messages.remove(&oldest);
+                    }
+                    None => break,
+                }
+            }
+        }
+
+        self.messages.insert(id.clone(), msg);
+        self.order.push_back(id);
+    }
+
+    /// Removes and returns an entry (used by revoke handling).
+    fn get(&mut self, id: &str) -> Option<CachedMessage> {
+        let now = current_timestamp();
+        self.purge_expired(now);
+        let found = self.messages.remove(id);
+        if found.is_some() {
+            self.order.retain(|k| k != id);
+        }
+        found
+    }
+
+    /// Applies an edit to the cached parent and returns the previous entry.
+    fn update_from_edit(&mut self, id: &str, edited: &wa::Message) -> Option<CachedMessage> {
+        let now = current_timestamp();
+        self.purge_expired(now);
+
+        let old = self.messages.get(id)?.clone();
+        let entry = self.messages.get_mut(id)?;
+        entry.body = extract_message_text(edited);
+        entry.msg_type = classify_message_type(edited);
+        entry.message = Arc::new(edited.clone());
+        entry.cached_at = now;
+        let updated = entry.clone();
+
+        // Refresh recency so an actively edited message is not the next eviction.
+        self.order.retain(|k| k != id);
+        self.order.push_back(id.to_string());
+
+        let _ = updated;
+        Some(old)
+    }
+
+    fn len(&self) -> usize {
+        self.messages.len()
+    }
+
+    fn max_size(&self) -> usize {
+        self.max_size
+    }
+
+    fn ttl_days(&self) -> u64 {
+        self.ttl.map(|ttl| ttl.as_secs() / 86_400).unwrap_or(0)
+    }
+}
+
+/// Small FIFO + TTL set used to drop duplicate revoke notifications when an
+/// interrupted offline drain redelivers the same message.
+struct RecentSet {
+    seen: HashMap<String, u64>,
+    order: VecDeque<String>,
+    max_size: usize,
+    ttl_secs: u64,
+}
+
+impl RecentSet {
+    fn new(max_size: usize, ttl: Duration) -> Self {
+        Self {
+            seen: HashMap::new(),
+            order: VecDeque::new(),
+            max_size,
+            ttl_secs: ttl.as_secs(),
+        }
+    }
+
+    fn purge(&mut self, now: u64) {
+        if self.ttl_secs == 0 {
+            return;
+        }
+        self.seen
+            .retain(|_, at| now.saturating_sub(*at) < self.ttl_secs);
+        self.order.retain(|k| self.seen.contains_key(k));
+    }
+
+    /// Returns true when the key is new, false when it was already seen.
+    fn mark_at(&mut self, key: &str, now: u64) -> bool {
+        self.purge(now);
+        if self.seen.contains_key(key) {
+            return false;
+        }
+        if self.max_size > 0 {
+            while self.seen.len() >= self.max_size {
+                match self.order.pop_front() {
+                    Some(old) => {
+                        self.seen.remove(&old);
+                    }
+                    None => break,
+                }
+            }
+        }
+        self.seen.insert(key.to_string(), now);
+        self.order.push_back(key.to_string());
+        true
+    }
+
+    fn mark(&mut self, key: &str) -> bool {
+        self.mark_at(key, current_timestamp())
+    }
+}
+
+fn current_timestamp() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn format_time(timestamp: u64) -> String {
+    use chrono::{DateTime, Utc};
+    DateTime::<Utc>::from_timestamp(timestamp as i64, 0)
+        .map(|dt| {
+            dt.with_timezone(&chrono_tz::Asia::Jakarta)
+                .format("%d/%m/%Y %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|| "Unknown".to_string())
+}
+
+/// Draws the pairing payload as a scannable QR in the terminal.
+fn print_qr(data: &str) {
+    match qrcode::QrCode::new(data.as_bytes()) {
+        Ok(code) => {
+            let art = code
+                .render::<qrcode::render::unicode::Dense1x2>()
+                .quiet_zone(true)
+                .build();
+            println!(
+                "\n=== Scan di WhatsApp > Perangkat Tertaut > Tautkan Perangkat ===\n\n{}\n\n(QR berlaku ~20 detik; kalau kedaluwarsa, QR baru dicetak otomatis.)\n",
+                art
+            );
+        }
+        Err(e) => {
+            println!("Gagal membuat QR ({e}). Payload mentah:\n{data}\n");
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+
+    info!("Starting WhatsApp anti-delete bot");
+
+    // No hardcoded recipient. When TARGET_JID is unset, notifications go to this
+    // bot's own account ("message yourself") instead of leaking to a stranger.
+    let target_jid: Option<Jid> = match std::env::var("TARGET_JID") {
+        Ok(v) if !v.trim().is_empty() => Some(
+            v.trim()
+                .parse::<Jid>()
+                .map_err(|e| anyhow::anyhow!("TARGET_JID tidak valid ({v}): {e}"))?,
+        ),
+        _ => None,
+    };
+
+    let pair_phone = std::env::var("PAIR_PHONE").ok();
+    let port: u16 = std::env::var("PORT")
+        .unwrap_or_else(|_| "8080".to_string())
+        .parse()?;
+    let db_path = std::env::var("DB_PATH").unwrap_or_else(|_| "whatsapp.db".to_string());
+
+    // Cache shape is configurable. `CACHE_MAX=0` disables the cap entirely and
+    // `CACHE_TTL_DAYS=0` disables expiry, so nothing is ever evicted.
+    // The default keeps RAM tiny on a 512 MB Render tier.
+    let cache_max: usize = std::env::var("CACHE_MAX")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(500);
+    let cache_ttl_days: u64 = std::env::var("CACHE_TTL_DAYS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(7);
+    let cache_ttl =
+        (cache_ttl_days > 0).then(|| Duration::from_secs(cache_ttl_days * 24 * 60 * 60));
+    info!(
+        "Cache: max {} pesan (0 = tanpa batas), TTL {} hari (0 = tanpa kedaluwarsa), in-memory",
+        cache_max, cache_ttl_days
+    );
+
+    // WhatsApp menahan pesan selama device offline lalu mengirimnya saat
+    // reconnect (offline sync). Command dari backlog itu tidak boleh dijalankan
+    // saat startup, jadi command yang lebih tua dari batas ini diabaikan.
+    let command_max_age_secs: i64 = std::env::var("COMMAND_MAX_AGE_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    info!(
+        "Command backlog guard: abaikan command lebih tua dari {} detik",
+        command_max_age_secs
+    );
+
+    // Public commands are rate-limited per sender+chat. 0 disables the limit.
+    let command_cooldown_secs: u64 = std::env::var("COMMAND_COOLDOWN_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5);
+    // Command replies are revoked after this many seconds. 0 keeps them.
+    let command_reply_ttl_secs: u64 = std::env::var("COMMAND_REPLY_TTL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30);
+    info!(
+        "Command UX: cooldown {} detik (0 = nonaktif), balasan dihapus setelah {} detik (0 = tetap)",
+        command_cooldown_secs, command_reply_ttl_secs
+    );
+
+    // Command access: !ping, !stats, !help, !health and !version are public.
+    // Empty OWNER_JID keeps !antidelete, !rvo and !cache open to everyone
+    // (legacy behavior); otherwise only these JIDs (comma-separated) may run
+    // them. Messages from the bot's own account are always allowed.
+    let owner_jids: Vec<Jid> = match std::env::var("OWNER_JID") {
+        Ok(v) if !v.trim().is_empty() => v
+            .split(',')
+            .map(|raw| {
+                raw.trim()
+                    .parse::<Jid>()
+                    .map_err(|e| anyhow::anyhow!("OWNER_JID tidak valid ({}): {e}", raw.trim()))
+            })
+            .collect::<Result<Vec<_>>>()?,
+        _ => Vec::new(),
+    };
+    if owner_jids.is_empty() {
+        warn!("OWNER_JID belum diset: !antidelete, !rvo dan !cache terbuka untuk semua orang");
+    } else {
+        let list = owner_jids
+            .iter()
+            .map(|j| j.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        info!("!antidelete, !rvo dan !cache hanya untuk owner: {}", list);
+    }
+
+    // Backlog anti-delete flood guard. Revokes from the offline drain older
+    // than the age limit are dropped, and at most `max_notifications` backlog
+    // notices are forwarded per startup (0 = no limit).
+    let backlog_max_age_hours: i64 = std::env::var("BACKLOG_MAX_AGE_HOURS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(24);
+    let backlog_max_notifications: u64 = std::env::var("BACKLOG_MAX_NOTIFICATIONS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30);
+    info!(
+        "Backlog guard: max {} notifikasi, umur maks {} jam (0 = tanpa batas)",
+        backlog_max_notifications, backlog_max_age_hours
+    );
+
+    let state = AppState {
+        message_cache: Arc::new(Mutex::new(MessageCache::new(cache_max, cache_ttl))),
+        anti_delete_enabled: Arc::new(RwLock::new(true)),
+        target_jid: target_jid.clone(),
+        started_at: Arc::new(Instant::now()),
+        stats: Arc::new(Mutex::new(Stats::default())),
+        status_cache: Arc::new(Mutex::new(MessageCache::new(500, None))),
+        commands_restricted: !owner_jids.is_empty(),
+    };
+
+    // Health check server for Render
+    let health_state = state.clone();
+    let health_router = Router::new()
+        .route("/health", get(health_check))
+        .with_state(health_state);
+
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port)).await?;
+    info!("Health check server listening on 0.0.0.0:{}", port);
+    tokio::spawn(async move {
+        if let Err(e) = serve(listener, health_router).await {
+            error!("Health server error: {}", e);
+        }
+    });
+
+    let mut builder = Bot::builder()
+        .with_backend(SqliteStore::open(&db_path).await?)
+        .skip_history_sync();
+
+    if let Some(phone) = pair_phone {
+        builder = builder
+            .with_pair_code(PairCodeOptions {
+                phone_number: phone,
+                ..Default::default()
+            })
+            .on_pair_code(|code, _timeout| async move {
+                println!("Pairing code: {}", code);
+            });
+    } else {
+        builder = builder.on_qr_code(|code, _timeout| async move {
+            print_qr(code.as_str());
+        });
+    }
+
+    // ---- handler 1: cache incoming messages ----
+    let cache_a = state.message_cache.clone();
+    let stats_a = state.stats.clone();
+    let status_a = state.status_cache.clone();
+    builder = builder.on_message(move |ctx: MessageContext| {
+        let cache = cache_a.clone();
+        let stats = stats_a.clone();
+        let status = status_a.clone();
+        let msg = ctx.message.clone();
+        let info = ctx.info.clone();
+
+        async move {
+            if msg.protocol_message.is_set() {
+                return;
+            }
+
+            let from = info.source.chat.clone();
+            // Newsletters/channels are noisy and have no anti-delete value.
+            if from.is_newsletter() {
+                return;
+            }
+
+            // Status updates go into a separate, small cache (max 500).
+            if from.is_status_broadcast() {
+                let mut sc = status.lock().await;
+                sc.insert(CachedMessage {
+                    id: info.id.to_string(),
+                    from: from.clone(),
+                    sender: info.source.sender.clone(),
+                    sender_name: sender_name_for(&info),
+                    body: extract_message_text(msg.as_ref()),
+                    msg_type: classify_message_type(msg.as_ref()),
+                    message: msg.clone(),
+                    timestamp: info.timestamp.timestamp() as u64,
+                    cached_at: current_timestamp(),
+                });
+                stats.lock().await.statuses_captured += 1;
+                return;
+            }
+
+            let sender_jid = info.source.sender.clone();
+            let sender_name = sender_name_for(&info);
+
+            let body = extract_message_text(msg.as_ref());
+            let msg_type = classify_message_type(msg.as_ref());
+
+            let cached = CachedMessage {
+                id: info.id.to_string(),
+                from: info.source.chat.clone(),
+                sender: sender_jid,
+                sender_name,
+                body,
+                msg_type: msg_type.clone(),
+                message: msg.clone(),
+                timestamp: info.timestamp.timestamp() as u64,
+                cached_at: current_timestamp(),
+            };
+
+            cache.lock().await.insert(cached);
+            stats.lock().await.captured += 1;
+            debug!("Cached {} message {}", msg_type, info.id);
+        }
+    });
+
+    // ---- handler 2: revoke -> anti-delete ----
+    let cache_b = state.message_cache.clone();
+    let anti_delete_b = state.anti_delete_enabled.clone();
+    let target_b = state.target_jid.clone();
+    let stats_b = state.stats.clone();
+    let status_b = state.status_cache.clone();
+    // 1000 recent revokes, 1 hour TTL: enough to swallow a redelivered drain.
+    let dedup_b = Arc::new(Mutex::new(RecentSet::new(1000, Duration::from_secs(3600))));
+    let backlog_age = backlog_max_age_hours;
+    let backlog_max = backlog_max_notifications;
+
+    builder = builder.on_event_for(
+        &[EventKind::Messages],
+        move |event: Arc<Event>, client: Arc<Client>| {
+            let cache = cache_b.clone();
+            let anti_delete = anti_delete_b.clone();
+            let target = target_b.clone();
+            let stats = stats_b.clone();
+            let status = status_b.clone();
+            let dedup = dedup_b.clone();
+            let client = client.clone();
+
+            async move {
+                let Event::Messages(msgs) = event.as_ref() else {
+                    return;
+                };
+
+                for inbound in msgs {
+                    let msg = &inbound.message;
+                    if !msg.protocol_message.is_set() {
+                        continue;
+                    }
+                    let Some(proto) = msg.protocol_message.as_option() else {
+                        continue;
+                    };
+                    if proto.r#type != Some(wa::message::protocol_message::Type::REVOKE) {
+                        continue;
+                    }
+
+                    let revoked_id = proto
+                        .key
+                        .as_option()
+                        .and_then(|k| k.id.clone())
+                        .unwrap_or_default();
+                    if revoked_id.is_empty() {
+                        continue;
+                    }
+
+                    // Status deletions live in the separate status cache.
+                    let is_status_revoke = inbound.info.source.chat.is_status_broadcast();
+                    let cached = if is_status_revoke {
+                        let mut sc = status.lock().await;
+                        let found = sc.get(&revoked_id);
+                        drop(sc);
+                        match found {
+                            Some(c) => c,
+                            None => {
+                                stats.lock().await.revoke_misses += 1;
+                                continue;
+                            }
+                        }
+                    } else {
+                        let mut cache_guard = cache.lock().await;
+                        let found = cache_guard.get(&revoked_id);
+                        drop(cache_guard);
+                        match found {
+                            Some(c) => c,
+                            None => {
+                                stats.lock().await.revoke_misses += 1;
+                                continue;
+                            }
+                        }
+                    };
+
+                    if !*anti_delete.read().await {
+                        continue;
+                    }
+
+                    // Ignore revokes performed by this bot's own account.
+                    let own_jid = client.pn();
+                    if let Some(ref own) = own_jid {
+                        if cached.sender == *own {
+                            stats.lock().await.revoked_ignored_self += 1;
+                            continue;
+                        }
+                    }
+
+                    // Destination: TARGET_JID when set, otherwise this bot's own
+                    // number ("message yourself"). Never a hardcoded stranger.
+                    let destination = match target {
+                        Some(ref jid) => jid.clone(),
+                        None => match own_jid {
+                            Some(jid) => jid,
+                            None => {
+                                warn!(
+                                    "TARGET_JID belum diset dan nomor bot belum diketahui; notifikasi {} dilewati",
+                                    revoked_id
+                                );
+                                continue;
+                            }
+                        },
+                    };
+
+                    // Drop revokes that are too old: a long downtime must not
+                    // replay weeks of deletions into the target chat.
+                    let age_secs = chrono::Utc::now()
+                        .signed_duration_since(inbound.info.timestamp)
+                        .num_seconds();
+                    if backlog_age > 0 && age_secs > backlog_age * 3600 {
+                        stats.lock().await.backlog_skipped += 1;
+                        debug!(
+                            "Anti-delete: lewati revoke lama {} ({} jam)",
+                            revoked_id,
+                            age_secs / 3600
+                        );
+                        continue;
+                    }
+
+                    // A redelivered revoke (interrupted offline drain) must not
+                    // produce a second notification. Dedup runs before the
+                    // backlog cap so redeliveries cannot consume its slots.
+                    let dedup_key = format!("{}:{}", cached.from, revoked_id);
+                    if !dedup.lock().await.mark(&dedup_key) {
+                        stats.lock().await.duplicates_ignored += 1;
+                        debug!("Anti-delete: duplikat {} dilewati", revoked_id);
+                        continue;
+                    }
+
+                    // Cap backlog notifications per startup. Live revokes are
+                    // never capped; only messages replayed by offline sync.
+                    if inbound.info.is_offline {
+                        let (allowed, notify) = {
+                            let mut s = stats.lock().await;
+                            if backlog_max > 0 && s.backlog_forwarded >= backlog_max {
+                                s.backlog_skipped += 1;
+                                let notify = !s.backlog_notice_sent;
+                                s.backlog_notice_sent = true;
+                                (false, notify)
+                            } else {
+                                s.backlog_forwarded += 1;
+                                (true, false)
+                            }
+                        };
+                        if !allowed {
+                            if notify {
+                                let mut notice = wa::Message::default();
+                                notice.conversation = Some(format!(
+                                    "⚠️ *Backlog Anti-Delete*\n━━━━━━━━━━━━━━━\nNotifikasi lama melebihi batas {}.\nSisanya dilewati agar chat tidak dibanjiri.",
+                                    backlog_max
+                                ));
+                                let _ = client.send_message(destination.clone(), notice).await;
+                            }
+                            continue;
+                        }
+                    }
+
+                    info!(
+                        "Anti-delete: message {} revoked by {} -> kirim ke {}",
+                        revoked_id, cached.sender_name, destination
+                    );
+
+                    let deleted_at = format_time(current_timestamp());
+                    let sent_at = format_time(cached.timestamp);
+                    let location = chat_location(&client, &cached.from, is_status_revoke).await;
+
+                    let title = if is_status_revoke {
+                        "Status Dihapus!"
+                    } else {
+                        "Pesan Dihapus!"
+                    };
+                    let type_line = if cached.msg_type == "text" {
+                        String::new()
+                    } else {
+                        format!("📎 Tipe: {}\n", message_type_label(&cached.msg_type))
+                    };
+                    let header = format!(
+                        "🗑️ *{}*\n━━━━━━━━━━━━━━━\n👤 Dari: {}\n📍 Di: {}\n📤 Dikirim: {}\n🗑️ Dihapus: {}\n{}",
+                        title, cached.sender_name, location, sent_at, deleted_at, type_line
+                    );
+
+                    let is_media = is_media_type(&cached.msg_type);
+                    match send_cached_message(&client, &destination, &cached, &header).await {
+                        Ok(()) => {
+                            let mut s = stats.lock().await;
+                            s.recovered += 1;
+                            if is_media {
+                                s.media_recovered += 1;
+                            }
+                            if is_status_revoke {
+                                s.statuses_recovered += 1;
+                            }
+                        }
+                        Err(e) => {
+                            warn!("Gagal kirim notifikasi anti-delete {}: {e}", revoked_id);
+                            stats.lock().await.send_failures += 1;
+                        }
+                    }
+                }
+            }
+        },
+    );
+
+    // ---- handler 3: edits, commands and !rvo ----
+    let anti_delete_c = state.anti_delete_enabled.clone();
+    let started_c = state.started_at.clone();
+    let target_c = state.target_jid.clone();
+    let stats_c = state.stats.clone();
+    let cache_c = state.message_cache.clone();
+    let status_c = state.status_cache.clone();
+    let command_max_age = command_max_age_secs;
+    let cooldown = Arc::new(Mutex::new(RecentSet::new(
+        2000,
+        Duration::from_secs(command_cooldown_secs.max(1)),
+    )));
+    builder = builder.on_message(move |ctx: MessageContext| {
+        let anti_delete = anti_delete_c.clone();
+        let started = started_c.clone();
+        let target = target_c.clone();
+        let stats = stats_c.clone();
+        let cache = cache_c.clone();
+        let status = status_c.clone();
+        let cooldown = cooldown.clone();
+        let owners = owner_jids.clone();
+
+        async move {
+            // New-style edits are decrypted and rewrapped as
+            // protocol_message.edited_message before handlers run, so both
+            // legacy and new-style edits arrive here with the same shape.
+            if handle_message_edit(&ctx, &cache, &anti_delete, &target, &stats).await {
+                return;
+            }
+
+            let request_at = Instant::now();
+            let body = extract_message_text(ctx.message.as_ref());
+            let trimmed = body.trim();
+            if !trimmed.starts_with('!') {
+                return;
+            }
+            let Some((command, arg)) = parse_command(trimmed) else {
+                return;
+            };
+
+            // Backlog offline ikut masuk ke handler ini. Command lama seperti
+            // `!antidelete off` atau `!rvo` tidak boleh jalan saat startup.
+            // Anti-delete (handler 1/2) tetap memproses pesan offline.
+            if is_stale(ctx.info.timestamp, command_max_age, chrono::Utc::now()) {
+                stats.lock().await.commands_skipped += 1;
+                debug!(
+                    "Abaikan command lama {} (offline={}, id={})",
+                    command, ctx.info.is_offline, ctx.info.id
+                );
+                return;
+            }
+
+            // !ping, !stats, !help, !health dan !version publik. Command lain
+            // (!antidelete, !rvo, !cache) hanya untuk OWNER_JID atau akun bot
+            // sendiri; non-owner diabaikan tanpa balasan (stealth).
+            if !is_public_command(command)
+                && !is_authorized(
+                    &ctx.info.source.sender,
+                    ctx.info.source.sender_alt.as_ref(),
+                    ctx.info.source.is_from_me,
+                    &owners,
+                )
+            {
+                stats.lock().await.commands_denied += 1;
+                debug!(
+                    "Command {} ditolak dari {}",
+                    command, ctx.info.source.sender
+                );
+                return;
+            }
+
+            // Cooldown publik per pengirim+chat supaya satu orang tidak
+            // membanjiri grup. Command owner tidak dibatasi.
+            if is_rate_limited_command(command) && command_cooldown_secs > 0 {
+                let key = format!(
+                    "{}:{}:{}",
+                    ctx.info.source.chat,
+                    ctx.info.source.sender,
+                    command.to_ascii_lowercase()
+                );
+                if !cooldown.lock().await.mark(&key) {
+                    stats.lock().await.commands_cooldown += 1;
+                    debug!("Command {} dalam cooldown, dilewati", command);
+                    return;
+                }
+            }
+
+            if command.eq_ignore_ascii_case("!ping") {
+                let ms = request_at.elapsed().as_millis();
+                reply_temporary(
+                    &ctx,
+                    format!("🏓 *Pong!*\n⚡ Respon: {} ms", ms),
+                    command_reply_ttl_secs,
+                )
+                .await;
+                return;
+            }
+
+            if command.eq_ignore_ascii_case("!stats") {
+                let up = started.elapsed().as_secs();
+                let ms = request_at.elapsed().as_millis();
+                reply_temporary(
+                    &ctx,
+                    format!(
+                        "📊 *Statistik Bot*\n━━━━━━━━━━━━━━━\n⏱️ Uptime: {}\n💾 RAM: {:.1} MB\n📡 Ping: {} ms",
+                        format_uptime(up),
+                        rss_mb(),
+                        ms
+                    ),
+                    command_reply_ttl_secs,
+                )
+                .await;
+                return;
+            }
+
+            if command.eq_ignore_ascii_case("!help") {
+                reply_temporary(&ctx, help_text(), command_reply_ttl_secs).await;
+                return;
+            }
+
+            if command.eq_ignore_ascii_case("!version") {
+                reply_temporary(
+                    &ctx,
+                    format!(
+                        "🤖 *wa-bot* v{}\n━━━━━━━━━━━━━━━\nAnti-delete WhatsApp · cache in-memory",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                    command_reply_ttl_secs,
+                )
+                .await;
+                return;
+            }
+
+            if command.eq_ignore_ascii_case("!health") {
+                let cached = cache.lock().await.len();
+                let statuses = status.lock().await.len();
+                let enabled = *anti_delete.read().await;
+                let (captured, recovered, edits, failures) = {
+                    let s = stats.lock().await;
+                    (s.captured, s.recovered, s.edits_captured, s.send_failures)
+                };
+                reply_temporary(
+                    &ctx,
+                    format!(
+                        "🩺 *Health*\n━━━━━━━━━━━━━━━\n✅ Status: ok\n⏱️ Uptime: {}\n🛡️ Anti-delete: {} *{}*\n🗂️ Cache: {} pesan\n📸 Status: {} update\n📥 Tertangkap: {}\n♻️ Dipulihkan: {}\n✏️ Edit terdeteksi: {}\n⚠️ Gagal kirim: {}",
+                        format_uptime(started.elapsed().as_secs()),
+                        anti_delete_label(enabled).0,
+                        anti_delete_label(enabled).1,
+                        cached,
+                        statuses,
+                        captured,
+                        recovered,
+                        edits,
+                        failures
+                    ),
+                    command_reply_ttl_secs,
+                )
+                .await;
+                return;
+            }
+
+            if command.eq_ignore_ascii_case("!cache") {
+                let cache_guard = cache.lock().await;
+                let cached = cache_guard.len();
+                let max = cache_guard.max_size();
+                let ttl_days = cache_guard.ttl_days();
+                drop(cache_guard);
+                let statuses = status.lock().await.len();
+                reply_temporary(
+                    &ctx,
+                    format!(
+                        "🗂️ *Cache*\n━━━━━━━━━━━━━━━\n📦 Pesan: {} / {}\n⏳ TTL: {}\n📸 Status: {} / 500\n💾 RAM: {:.1} MB",
+                        cached,
+                        if max == 0 {
+                            "tanpa batas".to_string()
+                        } else {
+                            max.to_string()
+                        },
+                        if ttl_days == 0 {
+                            "tanpa kedaluwarsa".to_string()
+                        } else {
+                            format!("{} hari", ttl_days)
+                        },
+                        statuses,
+                        rss_mb()
+                    ),
+                    command_reply_ttl_secs,
+                )
+                .await;
+                return;
+            }
+
+            if command.eq_ignore_ascii_case("!rvo") {
+                // Stealth: jangan pernah balas ke chat asal, berhasil atau tidak.
+                if let Err(e) = handle_rvo(&ctx, target.clone()).await {
+                    warn!("RVO gagal: {e}");
+                }
+                return;
+            }
+
+            if !command.eq_ignore_ascii_case("!antidelete") {
+                return;
+            }
+
+            let enabled = match arg.map(|a| a.to_ascii_lowercase()) {
+                None => {
+                    let (icon, label) = anti_delete_label(*anti_delete.read().await);
+                    reply_temporary(
+                        &ctx,
+                        format!(
+                            "🛡️ *Anti-Delete*\n━━━━━━━━━━━━━━━\nStatus: {} *{}*\nUbah: *!antidelete on* | *!antidelete off*",
+                            icon, label
+                        ),
+                        command_reply_ttl_secs,
+                    )
+                    .await;
+                    return;
+                }
+                Some(a) if matches!(a.as_str(), "on" | "enable" | "true" | "1") => true,
+                Some(a) if matches!(a.as_str(), "off" | "disable" | "false" | "0") => false,
+                Some(_) => {
+                    reply_temporary(
+                        &ctx,
+                        "⚠️ Format salah.\nGunakan: *!antidelete on* atau *!antidelete off*",
+                        command_reply_ttl_secs,
+                    )
+                    .await;
+                    return;
+                }
+            };
+
+            *anti_delete.write().await = enabled;
+            let (icon, label) = anti_delete_label(enabled);
+            reply_temporary(
+                &ctx,
+                format!("🛡️ Anti-delete: {} *{}*", icon, label),
+                command_reply_ttl_secs,
+            )
+            .await;
+        }
+    });
+
+    let bot = builder.build().await?;
+    info!("Bot built successfully, starting...");
+    bot.run().await;
+
+    Ok(())
+}
+
+async fn health_check(State(state): State<AppState>) -> Json<HealthResponse> {
+    let (cached_messages, cache_max, cache_ttl_days) = {
+        let cache = state.message_cache.lock().await;
+        (cache.len(), cache.max_size(), cache.ttl_days())
+    };
+    let status_cached = state.status_cache.lock().await.len();
+    let enabled = *state.anti_delete_enabled.read().await;
+    let s = state.stats.lock().await;
+
+    Json(HealthResponse {
+        status: "ok".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        uptime_secs: state.started_at.elapsed().as_secs(),
+        cached_messages,
+        cache_max,
+        cache_ttl_days,
+        status_cached,
+        anti_delete_enabled: enabled,
+        rss_mb: rss_mb(),
+        captured: s.captured,
+        recovered: s.recovered,
+        media_recovered: s.media_recovered,
+        revoked_ignored_self: s.revoked_ignored_self,
+        revoke_misses: s.revoke_misses,
+        statuses_captured: s.statuses_captured,
+        statuses_recovered: s.statuses_recovered,
+        commands_restricted: state.commands_restricted,
+        commands_skipped: s.commands_skipped,
+        commands_denied: s.commands_denied,
+        commands_cooldown: s.commands_cooldown,
+        duplicates_ignored: s.duplicates_ignored,
+        edits_captured: s.edits_captured,
+        edits_recovered: s.edits_recovered,
+        edits_missed: s.edits_missed,
+        backlog_forwarded: s.backlog_forwarded,
+        backlog_skipped: s.backlog_skipped,
+        send_failures: s.send_failures,
+    })
+}
+
+/// Splits the first token from an optional argument.
+fn parse_command(text: &str) -> Option<(&str, Option<&str>)> {
+    let mut parts = text.split_whitespace();
+    let command = parts.next()?;
+    Some((command, parts.next()))
+}
+
+/// True when `timestamp` is older than `max_age_secs`; 0 disables the check.
+fn is_stale(
+    timestamp: chrono::DateTime<chrono::Utc>,
+    max_age_secs: i64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    if max_age_secs <= 0 {
+        return false;
+    }
+    now.signed_duration_since(timestamp).num_seconds() > max_age_secs
+}
+
+/// Commands that anyone may use, even when OWNER_JID restricts the rest.
+fn is_public_command(command: &str) -> bool {
+    command.eq_ignore_ascii_case("!ping")
+        || command.eq_ignore_ascii_case("!stats")
+        || command.eq_ignore_ascii_case("!help")
+        || command.eq_ignore_ascii_case("!health")
+        || command.eq_ignore_ascii_case("!version")
+}
+
+/// Public commands that get the per-sender cooldown.
+fn is_rate_limited_command(command: &str) -> bool {
+    command.eq_ignore_ascii_case("!ping") || command.eq_ignore_ascii_case("!stats")
+}
+
+fn help_text() -> String {
+    [
+        "🤖 *Bantuan wa-bot*",
+        "━━━━━━━━━━━━━━━",
+        "🏓 *!ping* — cek respon bot",
+        "📊 *!stats* — uptime, RAM, ping",
+        "🩺 *!health* — status & counter",
+        "ℹ️ *!version* — versi bot",
+        "",
+        "🔒 *Khusus owner:*",
+        "🗂️ *!cache* — ukuran cache",
+        "🛡️ *!antidelete* — status / on / off",
+        "👁️ *!rvo* — buka media view once (reply pesan)",
+        "",
+        "!ping & !stats punya cooldown; balasan command dihapus otomatis.",
+    ]
+    .join("\n")
+}
+
+/// Push name is the only per-message display name the library exposes.
+/// Fall back to the phone number when WhatsApp did not include one.
+fn sender_name_for(info: &MessageInfo) -> String {
+    if !info.push_name.is_empty() {
+        info.push_name.to_string()
+    } else {
+        info.source
+            .sender
+            .to_string()
+            .split('@')
+            .next()
+            .unwrap_or("Unknown")
+            .to_string()
+    }
+}
+
+/// Owners are matched by canonical JID, including the sender's alternate
+/// identity (PN vs LID). An empty list keeps the legacy "anyone" behavior.
+fn is_authorized(sender: &Jid, sender_alt: Option<&Jid>, is_from_me: bool, owners: &[Jid]) -> bool {
+    if owners.is_empty() || is_from_me {
+        return true;
+    }
+    owners.iter().any(|owner| {
+        sender.is_same_chat_as(owner) || sender_alt.is_some_and(|alt| alt.is_same_chat_as(owner))
+    })
+}
+
+fn anti_delete_label(enabled: bool) -> (&'static str, &'static str) {
+    if enabled {
+        ("✅", "Aktif")
+    } else {
+        ("⛔", "Nonaktif")
+    }
+}
+
+fn format_uptime(secs: u64) -> String {
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let minutes = (secs % 3_600) / 60;
+    let seconds = secs % 60;
+    if days > 0 {
+        format!("{}d {}h {}m", days, hours, minutes)
+    } else if hours > 0 {
+        format!("{}h {}m {}s", hours, minutes, seconds)
+    } else if minutes > 0 {
+        format!("{}m {}s", minutes, seconds)
+    } else {
+        format!("{}s", seconds)
+    }
+}
+
+/// Sends a command reply and revokes it after `ttl_secs` when enabled.
+async fn reply_temporary(ctx: &MessageContext, text: impl Into<String>, ttl_secs: u64) {
+    match ctx.reply(text).await {
+        Ok(sent) => {
+            if ttl_secs == 0 {
+                return;
+            }
+            let client = ctx.client.clone();
+            let chat = ctx.info.source.chat.clone();
+            let message_id = sent.message_id.to_string();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(ttl_secs)).await;
+                if let Err(e) = client
+                    .revoke_message_raw(chat, message_id, RevokeType::Sender)
+                    .await
+                {
+                    debug!("Gagal hapus balasan command: {e}");
+                }
+            });
+        }
+        Err(e) => warn!("Gagal kirim balasan command: {e}"),
+    }
+}
+
+/// Handles legacy and new-style MESSAGE_EDIT envelopes. Returns true when the
+/// message was an edit, even if it could not be matched to a cached parent.
+async fn handle_message_edit(
+    ctx: &MessageContext,
+    cache: &Arc<Mutex<MessageCache>>,
+    anti_delete: &Arc<RwLock<bool>>,
+    target: &Option<Jid>,
+    stats: &Arc<Mutex<Stats>>,
+) -> bool {
+    let Some(proto) = ctx.message.protocol_message.as_option() else {
+        return false;
+    };
+    if proto.r#type != Some(wa::message::protocol_message::Type::MESSAGE_EDIT) {
+        return false;
+    }
+
+    let Some(parent_id) = proto.key.as_option().and_then(|k| k.id.clone()) else {
+        return true;
+    };
+    let Some(edited) = proto.edited_message.as_option() else {
+        return true;
+    };
+
+    let old = {
+        let mut cache_guard = cache.lock().await;
+        cache_guard.update_from_edit(&parent_id, edited)
+    };
+    let Some(old) = old else {
+        stats.lock().await.edits_missed += 1;
+        debug!(
+            "Edit {}: parent {} tidak ada di cache",
+            ctx.info.id, parent_id
+        );
+        return true;
+    };
+    stats.lock().await.edits_captured += 1;
+
+    // Cache refresh happens even when notifications are disabled.
+    if !*anti_delete.read().await {
+        return true;
+    }
+
+    // Ignore edits made from the bot's own account, including its own replies.
+    if ctx.info.source.is_from_me {
+        return true;
+    }
+    let own_jid = ctx.client.pn();
+    if let Some(ref own) = own_jid {
+        if old.sender == *own {
+            return true;
+        }
+    }
+
+    // Status edits are not part of the anti-delete notification path.
+    if old.from.is_status_broadcast() {
+        return true;
+    }
+
+    let new_type = classify_message_type(edited);
+    let new_body = extract_message_text(edited);
+    if old.msg_type == new_type && old.body.trim() == new_body.trim() {
+        return true;
+    }
+
+    let destination = match target {
+        Some(jid) => jid.clone(),
+        None => match own_jid {
+            Some(jid) => jid,
+            None => {
+                warn!(
+                    "TARGET_JID belum diset dan nomor bot belum diketahui; edit {} dilewati",
+                    parent_id
+                );
+                return true;
+            }
+        },
+    };
+
+    let location = chat_location(&ctx.client, &old.from, false).await;
+    let text = format!(
+        "✏️ *Pesan Diedit!*\n━━━━━━━━━━━━━━━\n👤 Dari: {}\n📍 Di: {}\n📤 Dikirim: {}\n✏️ Diedit: {}\n\n📝 *Sebelum:*\n{}\n\n📝 *Sesudah:*\n{}",
+        old.sender_name,
+        location,
+        format_time(old.timestamp),
+        format_time(current_timestamp()),
+        display_body(&old.msg_type, &old.body),
+        display_body(&new_type, &new_body),
+    );
+
+    let mut out = wa::Message::default();
+    out.conversation = Some(text);
+    match ctx.client.send_message(destination, out).await {
+        Ok(_) => {
+            stats.lock().await.edits_recovered += 1;
+            info!(
+                "Edit: message {} diedit oleh {}",
+                parent_id, old.sender_name
+            );
+        }
+        Err(e) => {
+            warn!("Gagal kirim notifikasi edit {}: {e}", parent_id);
+            stats.lock().await.send_failures += 1;
+        }
+    }
+    true
+}
+
+/// Human-readable chat location used by both revoke and edit notifications.
+async fn chat_location(client: &Client, chat: &Jid, is_status: bool) -> String {
+    if is_status || chat.is_status_broadcast() {
+        return "Status".to_string();
+    }
+    if chat.to_string().ends_with("@g.us") {
+        match client.groups().fetch_metadata(chat).await {
+            Ok(meta) => match meta.subject {
+                Some(s) if !s.trim().is_empty() => s,
+                _ => "Grup (tanpa nama)".to_string(),
+            },
+            Err(e) => {
+                debug!("Gagal ambil nama grup {}: {e}", chat);
+                "Grup".to_string()
+            }
+        }
+    } else {
+        "Chat Pribadi".to_string()
+    }
+}
+
+fn display_body(msg_type: &str, body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        format!("[{}]", message_type_label(msg_type))
+    } else {
+        truncate_text(trimmed, 1500)
+    }
+}
+
+fn truncate_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+fn extract_message_text(msg: &wa::Message) -> String {
+    let msg = msg.get_base_message();
+
+    if let Some(conv) = &msg.conversation {
+        return conv.clone();
+    }
+    if msg.extended_text_message.is_set() {
+        return msg.extended_text_message.text.clone().unwrap_or_default();
+    }
+    if msg.image_message.is_set() {
+        return msg.image_message.caption.clone().unwrap_or_default();
+    }
+    if msg.instant_image_message.is_set() {
+        return msg
+            .instant_image_message
+            .caption
+            .clone()
+            .unwrap_or_default();
+    }
+    if msg.video_message.is_set() {
+        return msg.video_message.caption.clone().unwrap_or_default();
+    }
+    if msg.ptv_message.is_set() {
+        return msg.ptv_message.caption.clone().unwrap_or_default();
+    }
+    if msg.document_message.is_set() {
+        let doc = &msg.document_message;
+        return doc
+            .caption
+            .clone()
+            .or_else(|| doc.file_name.clone())
+            .or_else(|| doc.title.clone())
+            .unwrap_or_default();
+    }
+    if msg.location_message.is_set() {
+        let loc = &msg.location_message;
+        return loc
+            .name
+            .clone()
+            .or_else(|| loc.address.clone())
+            .or_else(|| loc.comment.clone())
+            .unwrap_or_default();
+    }
+    if msg.live_location_message.is_set() {
+        return msg
+            .live_location_message
+            .caption
+            .clone()
+            .unwrap_or_default();
+    }
+    if msg.contact_message.is_set() {
+        return msg.contact_message.display_name.clone().unwrap_or_default();
+    }
+    if msg.contacts_array_message.is_set() {
+        return msg
+            .contacts_array_message
+            .display_name
+            .clone()
+            .unwrap_or_default();
+    }
+    if msg.poll_creation_message.is_set() {
+        return msg.poll_creation_message.name.clone().unwrap_or_default();
+    }
+    if msg.event_message.is_set() {
+        let event = &msg.event_message;
+        return event
+            .name
+            .clone()
+            .or_else(|| event.description.clone())
+            .unwrap_or_default();
+    }
+    if msg.event_invite_message.is_set() {
+        let event = &msg.event_invite_message;
+        return event
+            .event_title
+            .clone()
+            .or_else(|| event.caption.clone())
+            .unwrap_or_default();
+    }
+    if msg.group_invite_message.is_set() {
+        let invite = &msg.group_invite_message;
+        return invite
+            .group_name
+            .clone()
+            .or_else(|| invite.caption.clone())
+            .unwrap_or_default();
+    }
+    if msg.product_message.is_set() {
+        let product = &msg.product_message;
+        return product
+            .product
+            .as_option()
+            .and_then(|p| p.title.clone())
+            .or_else(|| product.body.clone())
+            .unwrap_or_default();
+    }
+    if msg.order_message.is_set() {
+        let order = &msg.order_message;
+        return order
+            .order_title
+            .clone()
+            .or_else(|| order.message.clone())
+            .unwrap_or_default();
+    }
+    if msg.invoice_message.is_set() {
+        return msg.invoice_message.note.clone().unwrap_or_default();
+    }
+    if msg.buttons_message.is_set() {
+        return msg.buttons_message.content_text.clone().unwrap_or_default();
+    }
+    if msg.buttons_response_message.is_set() {
+        return msg
+            .buttons_response_message
+            .selected_button_id
+            .clone()
+            .unwrap_or_default();
+    }
+    if msg.list_message.is_set() {
+        let list = &msg.list_message;
+        return list
+            .title
+            .clone()
+            .or_else(|| list.description.clone())
+            .unwrap_or_default();
+    }
+    if msg.list_response_message.is_set() {
+        let list = &msg.list_response_message;
+        return list
+            .title
+            .clone()
+            .or_else(|| list.description.clone())
+            .or_else(|| {
+                list.single_select_reply
+                    .as_option()
+                    .and_then(|r| r.selected_row_id.clone())
+            })
+            .unwrap_or_default();
+    }
+    if msg.template_button_reply_message.is_set() {
+        let reply = &msg.template_button_reply_message;
+        return reply
+            .selected_display_text
+            .clone()
+            .or_else(|| reply.selected_id.clone())
+            .unwrap_or_default();
+    }
+    if msg.interactive_message.is_set() {
+        return msg
+            .interactive_message
+            .body
+            .as_option()
+            .and_then(|b| b.text.clone())
+            .unwrap_or_default();
+    }
+    if msg.interactive_response_message.is_set() {
+        return msg
+            .interactive_response_message
+            .body
+            .as_option()
+            .and_then(|b| b.text.clone())
+            .unwrap_or_default();
+    }
+    if msg.reaction_message.is_set() {
+        return msg.reaction_message.text.clone().unwrap_or_default();
+    }
+    if msg.sticker_pack_message.is_set() {
+        let pack = &msg.sticker_pack_message;
+        return pack
+            .name
+            .clone()
+            .or_else(|| pack.caption.clone())
+            .unwrap_or_default();
+    }
+    String::new()
+}
+
+fn classify_message_type(msg: &wa::Message) -> String {
+    let msg = msg.get_base_message();
+
+    if msg.conversation.is_some() || msg.extended_text_message.is_set() {
+        return "text".to_string();
+    }
+    if msg.image_message.is_set() || msg.instant_image_message.is_set() {
+        return "image".to_string();
+    }
+    if msg.video_message.is_set() || msg.ptv_message.is_set() {
+        return "video".to_string();
+    }
+    if msg.audio_message.is_set() || msg.audio_sticker_message.is_set() {
+        return "audio".to_string();
+    }
+    if msg.sticker_message.is_set()
+        || msg.lottie_sticker_message.is_set()
+        || msg.sticker_pack_message.is_set()
+    {
+        return "sticker".to_string();
+    }
+    if msg.document_message.is_set() {
+        return "document".to_string();
+    }
+    if msg.location_message.is_set() {
+        return "location".to_string();
+    }
+    if msg.live_location_message.is_set() {
+        return "live_location".to_string();
+    }
+    if msg.contact_message.is_set() || msg.contacts_array_message.is_set() {
+        return "contact".to_string();
+    }
+    if msg.poll_creation_message.is_set()
+        || msg.poll_creation_message_v2.is_set()
+        || msg.poll_creation_message_v3.is_set()
+        || msg.poll_creation_message_v5.is_set()
+        || msg.poll_creation_message_v6.is_set()
+        || msg.poll_result_snapshot_message.is_set()
+        || msg.poll_result_snapshot_message_v3.is_set()
+    {
+        return "poll".to_string();
+    }
+    if msg.poll_update_message.is_set() {
+        return "poll_vote".to_string();
+    }
+    if msg.event_message.is_set() || msg.event_invite_message.is_set() {
+        return "event".to_string();
+    }
+    if msg.call.is_set()
+        || msg.call_log_messsage.is_set()
+        || msg.scheduled_call_creation_message.is_set()
+        || msg.bcall_message.is_set()
+    {
+        return "call".to_string();
+    }
+    if msg.group_invite_message.is_set() {
+        return "group_invite".to_string();
+    }
+    if msg.product_message.is_set() {
+        return "product".to_string();
+    }
+    if msg.order_message.is_set() {
+        return "order".to_string();
+    }
+    if msg.invoice_message.is_set() {
+        return "invoice".to_string();
+    }
+    if msg.send_payment_message.is_set()
+        || msg.request_payment_message.is_set()
+        || msg.decline_payment_request_message.is_set()
+        || msg.cancel_payment_request_message.is_set()
+        || msg.payment_invite_message.is_set()
+        || msg.payment_reminder_message.is_set()
+        || msg.split_payment_message.is_set()
+        || msg.split_payment_update_message.is_set()
+    {
+        return "payment".to_string();
+    }
+    if msg.buttons_message.is_set() {
+        return "buttons".to_string();
+    }
+    if msg.buttons_response_message.is_set() {
+        return "buttons_response".to_string();
+    }
+    if msg.list_message.is_set() {
+        return "list".to_string();
+    }
+    if msg.list_response_message.is_set() {
+        return "list_response".to_string();
+    }
+    if msg.template_message.is_set() {
+        return "template".to_string();
+    }
+    if msg.template_button_reply_message.is_set() {
+        return "template_reply".to_string();
+    }
+    if msg.interactive_message.is_set() {
+        return "interactive".to_string();
+    }
+    if msg.interactive_response_message.is_set() {
+        return "interactive_response".to_string();
+    }
+    if msg.reaction_message.is_set() || msg.enc_reaction_message.is_set() {
+        return "reaction".to_string();
+    }
+    if msg.pin_in_chat_message.is_set() {
+        return "pin".to_string();
+    }
+    if msg.keep_in_chat_message.is_set() {
+        return "keep".to_string();
+    }
+    if msg.album_message.is_set() {
+        return "album".to_string();
+    }
+    if msg.newsletter_admin_invite_message.is_set()
+        || msg.newsletter_follower_invite_message_v2.is_set()
+    {
+        return "newsletter_invite".to_string();
+    }
+    if msg.status_mention_message.is_set()
+        || msg.group_status_mention_message.is_set()
+        || msg.group_status_message.is_set()
+        || msg.group_status_message_v2.is_set()
+        || msg.status_add_yours.is_set()
+        || msg.status_question_answer_message.is_set()
+    {
+        return "status".to_string();
+    }
+    "other".to_string()
+}
+
+fn message_type_label(kind: &str) -> &'static str {
+    match kind {
+        "text" => "Teks",
+        "image" => "Gambar",
+        "video" => "Video",
+        "audio" => "Audio",
+        "sticker" => "Stiker",
+        "document" => "Dokumen",
+        "location" => "Lokasi",
+        "live_location" => "Lokasi Live",
+        "contact" => "Kontak",
+        "poll" => "Polling",
+        "poll_vote" => "Vote Polling",
+        "event" => "Acara",
+        "call" => "Panggilan",
+        "group_invite" => "Undangan Grup",
+        "product" => "Produk",
+        "order" => "Pesanan",
+        "invoice" => "Invoice",
+        "payment" => "Pembayaran",
+        "buttons" => "Tombol",
+        "buttons_response" => "Pilihan Tombol",
+        "list" => "Daftar",
+        "list_response" => "Pilihan Daftar",
+        "template" => "Template",
+        "template_reply" => "Pilihan Template",
+        "interactive" => "Interaktif",
+        "interactive_response" => "Pilihan Interaktif",
+        "reaction" => "Reaksi",
+        "pin" => "Pin",
+        "keep" => "Simpan",
+        "album" => "Album",
+        "newsletter_invite" => "Undangan Channel",
+        "status" => "Status",
+        _ => "Pesan",
+    }
+}
+
+fn is_media_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        "image" | "video" | "audio" | "sticker" | "document" | "album"
+    )
+}
+
+/// Types that can be relayed with `forward_message`. Structured or
+/// interaction-only messages are sent as a text notification instead.
+fn is_forwardable_type(kind: &str) -> bool {
+    !matches!(
+        kind,
+        "text" | "reaction" | "poll_vote" | "call" | "pin" | "keep" | "status" | "other"
+    )
+}
+
+/// !rvo — reveal a quoted view-once media by downloading it with its original
+/// CDN metadata and re-uploading it under a fresh key we own.
+///
+/// Stealth by design: this never replies in the source chat, whether it
+/// succeeds or fails. The result goes to the private target, and errors are
+/// only logged.
+async fn handle_rvo(ctx: &MessageContext, target: Option<Jid>) -> Result<()> {
+    let quoted = ctx
+        .message
+        .extended_text_message
+        .as_option()
+        .and_then(|e| e.context_info.as_option())
+        .and_then(|c| c.quoted_message.as_option());
+
+    let Some(q) = quoted else {
+        anyhow::bail!("tidak ada pesan yang direply");
+    };
+
+    // Unwrap view-once wrappers (V2, V2Extension, legacy) and ephemeral.
+    let mut inner = q;
+    for _ in 0..4 {
+        let next = inner
+            .view_once_message_v2
+            .as_option()
+            .and_then(|w| w.message.as_option())
+            .or_else(|| {
+                inner
+                    .view_once_message
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            })
+            .or_else(|| {
+                inner
+                    .view_once_message_v2_extension
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            })
+            .or_else(|| {
+                inner
+                    .ephemeral_message
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            });
+        match next {
+            Some(n) => inner = n,
+            None => break,
+        }
+    }
+
+    let view_once = inner
+        .image_message
+        .as_option()
+        .filter(|m| m.view_once == Some(true))
+        .map(|m| {
+            (
+                "image",
+                m.mimetype.as_deref(),
+                m.file_sha256.as_deref(),
+                m.file_enc_sha256.as_deref(),
+                m.file_length,
+                m.media_key.as_deref(),
+                m.direct_path.as_deref(),
+                m.url.as_deref(),
+            )
+        })
+        .or_else(|| {
+            inner
+                .video_message
+                .as_option()
+                .filter(|m| m.view_once == Some(true))
+                .map(|m| {
+                    (
+                        "video",
+                        m.mimetype.as_deref(),
+                        m.file_sha256.as_deref(),
+                        m.file_enc_sha256.as_deref(),
+                        m.file_length,
+                        m.media_key.as_deref(),
+                        m.direct_path.as_deref(),
+                        m.url.as_deref(),
+                    )
+                })
+        })
+        .or_else(|| {
+            inner
+                .audio_message
+                .as_option()
+                .filter(|m| m.view_once == Some(true))
+                .map(|m| {
+                    (
+                        "audio",
+                        m.mimetype.as_deref(),
+                        m.file_sha256.as_deref(),
+                        m.file_enc_sha256.as_deref(),
+                        m.file_length,
+                        m.media_key.as_deref(),
+                        m.direct_path.as_deref(),
+                        m.url.as_deref(),
+                    )
+                })
+        });
+
+    let Some((kind, mime, sha, enc_sha, len, key, direct, url)) = view_once else {
+        anyhow::bail!("pesan yang direply bukan media view once yang didukung");
+    };
+    let (Some(sha), Some(enc_sha), Some(len), Some(key)) = (sha, enc_sha, len, key) else {
+        anyhow::bail!("metadata media tidak lengkap");
+    };
+    if key.len() != 32 || sha.len() != 32 || enc_sha.len() != 32 {
+        anyhow::bail!("kunci media tidak valid");
+    }
+
+    let path = direct
+        .or(url)
+        .ok_or_else(|| anyhow::anyhow!("tidak ada directPath/url pada media"))?;
+
+    let media_type = match kind {
+        "image" => MediaType::Image,
+        "video" => MediaType::Video,
+        _ => MediaType::Audio,
+    };
+    let params = DownloadParams::encrypted(path, key, sha, enc_sha, len, media_type)?;
+
+    let bytes = ctx
+        .client
+        .download(&params, DownloadLimits::default())
+        .await?;
+
+    let uploaded = ctx
+        .client
+        .upload(bytes, media_type, UploadOptions::default())
+        .await?;
+
+    let mime = mime.unwrap_or(match kind {
+        "image" => "image/jpeg",
+        "video" => "video/mp4",
+        _ => "audio/mp4",
+    });
+
+    let mut out = wa::Message::default();
+    match kind {
+        "image" => {
+            let mut m = wa::message::ImageMessage::default();
+            m.mimetype = Some(mime.to_string());
+            m.file_length = Some(uploaded.file_length);
+            m.file_sha256 = Some(uploaded.file_sha256.to_vec());
+            m.file_enc_sha256 = Some(uploaded.file_enc_sha256.to_vec());
+            m.media_key = Some(uploaded.media_key.to_vec());
+            m.media_key_timestamp = Some(uploaded.media_key_timestamp);
+            m.direct_path = Some(uploaded.direct_path.clone());
+            m.url = Some(uploaded.url.clone());
+            out.image_message = MessageField::some(m);
+        }
+        "video" => {
+            let mut m = wa::message::VideoMessage::default();
+            m.mimetype = Some(mime.to_string());
+            m.file_length = Some(uploaded.file_length);
+            m.file_sha256 = Some(uploaded.file_sha256.to_vec());
+            m.file_enc_sha256 = Some(uploaded.file_enc_sha256.to_vec());
+            m.media_key = Some(uploaded.media_key.to_vec());
+            m.media_key_timestamp = Some(uploaded.media_key_timestamp);
+            m.direct_path = Some(uploaded.direct_path.clone());
+            m.url = Some(uploaded.url.clone());
+            out.video_message = MessageField::some(m);
+        }
+        _ => {
+            let mut m = wa::message::AudioMessage::default();
+            m.mimetype = Some(mime.to_string());
+            m.file_length = Some(uploaded.file_length);
+            m.file_sha256 = Some(uploaded.file_sha256.to_vec());
+            m.file_enc_sha256 = Some(uploaded.file_enc_sha256.to_vec());
+            m.media_key = Some(uploaded.media_key.to_vec());
+            m.media_key_timestamp = Some(uploaded.media_key_timestamp);
+            m.direct_path = Some(uploaded.direct_path.clone());
+            m.url = Some(uploaded.url.clone());
+            out.audio_message = MessageField::some(m);
+        }
+    }
+    // Hasil !rvo selalu ke chat pribadi (TARGET_JID / chat sendiri), bukan ke grup.
+    let destination = match target {
+        Some(jid) => jid,
+        None => match ctx.client.pn() {
+            Some(jid) => jid,
+            None => anyhow::bail!("nomor bot tidak diketahui, media tidak dikirim"),
+        },
+    };
+    ctx.client.send_message(destination, out).await?;
+    Ok(())
+}
+
+async fn send_cached_message(
+    client: &Arc<Client>,
+    target: &Jid,
+    cached: &CachedMessage,
+    header: &str,
+) -> Result<()> {
+    let proto = cached.message.as_ref();
+
+    if is_forwardable_type(&cached.msg_type) {
+        // Header bubble, then the relayed payload (forward keeps the CDN blob
+        // and any interactive/structured fields WhatsApp included).
+        let mut notice = wa::Message::default();
+        notice.conversation = Some(header.to_string());
+        let _ = client.send_message(target, notice).await?;
+
+        if let Err(e) = client.forward_message(target, proto).await {
+            warn!("Gagal forward {}: {e}", cached.msg_type);
+            let mut fallback = wa::Message::default();
+            fallback.conversation = Some(format!(
+                "⚠️ {} gagal diteruskan.",
+                message_type_label(&cached.msg_type)
+            ));
+            let _ = client.send_message(target, fallback).await?;
+        }
+    } else {
+        // Single bubble: header + original text. No separate header bubble.
+        let mut out = wa::Message::default();
+        out.conversation = Some(format!(
+            "{}💬 {}",
+            header,
+            display_body(&cached.msg_type, &cached.body)
+        ));
+        let _ = client.send_message(target, out).await?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn jid(raw: &str) -> Jid {
+        raw.parse().expect("valid test JID")
+    }
+
+    #[test]
+    fn parse_command_matches_only_the_first_token() {
+        assert_eq!(parse_command("!stats"), Some(("!stats", None)));
+        assert_eq!(
+            parse_command("!antidelete off"),
+            Some(("!antidelete", Some("off")))
+        );
+        assert_eq!(
+            parse_command("!antidelete  off  extra"),
+            Some(("!antidelete", Some("off")))
+        );
+        assert_eq!(
+            parse_command("!statsfoo").map(|(c, _)| c),
+            Some("!statsfoo")
+        );
+        assert_eq!(parse_command("   "), None);
+    }
+
+    #[test]
+    fn uptime_is_human_readable() {
+        assert_eq!(format_uptime(0), "0s");
+        assert_eq!(format_uptime(59), "59s");
+        assert_eq!(format_uptime(61), "1m 1s");
+        assert_eq!(format_uptime(3_661), "1h 1m 1s");
+        assert_eq!(format_uptime(90_061), "1d 1h 1m");
+    }
+
+    #[test]
+    fn ping_and_stats_are_public_commands() {
+        assert!(is_public_command("!ping"));
+        assert!(is_public_command("!PING"));
+        assert!(is_public_command("!stats"));
+        assert!(is_public_command("!Stats"));
+        assert!(is_public_command("!help"));
+        assert!(is_public_command("!health"));
+        assert!(is_public_command("!version"));
+        assert!(!is_public_command("!antidelete"));
+        assert!(!is_public_command("!rvo"));
+        assert!(!is_public_command("!cache"));
+        assert!(!is_public_command("!unknown"));
+
+        assert!(is_rate_limited_command("!ping"));
+        assert!(is_rate_limited_command("!STATS"));
+        assert!(!is_rate_limited_command("!help"));
+    }
+
+    #[test]
+    fn authorization_checks_sender_and_alt_identity() {
+        let owner = jid("628111@s.whatsapp.net");
+        let stranger = jid("628999@s.whatsapp.net");
+        let stranger_lid = jid("123456@lid");
+        let owners = std::slice::from_ref(&owner);
+
+        assert!(is_authorized(&stranger, None, false, &[]));
+        assert!(!is_authorized(&stranger, None, false, owners));
+        assert!(is_authorized(&owner, None, false, owners));
+        assert!(is_authorized(&stranger_lid, Some(&owner), false, owners));
+        assert!(is_authorized(&stranger, None, true, owners));
+    }
+
+    #[test]
+    fn stale_timestamps_are_detected() {
+        let now = chrono::Utc::now();
+        assert!(!is_stale(now, 300, now));
+        assert!(is_stale(now - chrono::Duration::seconds(301), 300, now));
+        assert!(!is_stale(now - chrono::Duration::seconds(301), 0, now));
+    }
+
+    #[test]
+    fn recent_set_dedups_evicts_and_expires() {
+        let mut set = RecentSet::new(2, Duration::from_secs(10));
+        assert!(set.mark_at("x", 100));
+        assert!(!set.mark_at("x", 100));
+
+        assert!(set.mark_at("a", 101));
+        assert!(set.mark_at("b", 102));
+        assert!(set.mark_at("c", 103)); // evicts a (FIFO)
+        assert!(set.mark_at("a", 104)); // evicts b
+        assert!(set.mark_at("b", 105)); // b was evicted, so new again
+        assert!(!set.mark_at("b", 106));
+        assert!(set.mark_at("b", 200)); // TTL expired
+    }
+
+    fn cached(id: &str, body: &str) -> CachedMessage {
+        let mut message = wa::Message::default();
+        message.conversation = Some(body.to_string());
+        CachedMessage {
+            id: id.to_string(),
+            from: jid("120363000000000000@g.us"),
+            sender: jid("628111@s.whatsapp.net"),
+            sender_name: "Tester".to_string(),
+            body: body.to_string(),
+            msg_type: "text".to_string(),
+            message: Arc::new(message),
+            timestamp: 1_700_000_000,
+            cached_at: current_timestamp(),
+        }
+    }
+
+    #[test]
+    fn cache_evicts_the_oldest_insert_instead_of_a_random_key() {
+        let mut cache = MessageCache::new(2, None);
+        cache.insert(cached("a", "a"));
+        cache.insert(cached("b", "b"));
+        cache.insert(cached("c", "c"));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get("a").is_none(), "a is the oldest and must go");
+
+        // Re-inserting b refreshes its position, so the next eviction is c.
+        cache.insert(cached("b", "b2"));
+        cache.insert(cached("d", "d"));
+        assert!(cache.get("c").is_none(), "c became the oldest");
+        assert!(cache.get("b").is_some(), "b was refreshed and must stay");
+        assert!(cache.get("d").is_some());
+    }
+
+    #[test]
+    fn cache_purges_entries_past_the_ttl() {
+        let mut cache = MessageCache::new(0, Some(Duration::from_secs(10)));
+        cache.insert(cached("a", "a"));
+        cache.messages.get_mut("a").unwrap().cached_at = current_timestamp() - 11;
+        cache.purge_expired(current_timestamp());
+        assert_eq!(cache.len(), 0);
+        assert!(!cache.order.iter().any(|id| id == "a"));
+    }
+
+    #[test]
+    fn edit_updates_the_cached_parent_body_and_recency() {
+        let mut cache = MessageCache::new(10, None);
+        cache.insert(cached("parent", "before"));
+
+        let mut edited = wa::Message::default();
+        edited.conversation = Some("after".to_string());
+        let old = cache
+            .update_from_edit("parent", &edited)
+            .expect("parent is cached");
+        assert_eq!(old.body, "before");
+
+        let updated = cache.get("parent").expect("still cached");
+        assert_eq!(updated.body, "after");
+        assert_eq!(updated.msg_type, "text");
+
+        let missing = cache.update_from_edit("missing", &edited);
+        assert!(missing.is_none());
+    }
+
+    #[test]
+    fn message_types_cover_structured_and_unknown_payloads() {
+        let mut location = wa::message::LocationMessage::default();
+        location.name = Some("Kantor".to_string());
+        let mut msg = wa::Message::default();
+        msg.location_message = MessageField::some(location);
+        assert_eq!(classify_message_type(&msg), "location");
+        assert_eq!(extract_message_text(&msg), "Kantor");
+        assert!(is_forwardable_type("location"));
+
+        let mut contact = wa::message::ContactMessage::default();
+        contact.display_name = Some("Budi".to_string());
+        let mut msg = wa::Message::default();
+        msg.contact_message = MessageField::some(contact);
+        assert_eq!(classify_message_type(&msg), "contact");
+        assert_eq!(extract_message_text(&msg), "Budi");
+
+        let mut reaction = wa::message::ReactionMessage::default();
+        reaction.text = Some("👍".to_string());
+        let mut msg = wa::Message::default();
+        msg.reaction_message = MessageField::some(reaction);
+        assert_eq!(classify_message_type(&msg), "reaction");
+        assert!(!is_forwardable_type("reaction"));
+
+        let msg = wa::Message::default();
+        assert_eq!(classify_message_type(&msg), "other");
+    }
+}

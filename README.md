@@ -1,0 +1,341 @@
+# WhatsApp Anti-Delete Bot
+
+Bot WhatsApp untuk memulihkan pesan dan media yang dihapus, mendeteksi pesan
+yang diedit, lalu meneruskan salinannya ke chat tujuan yang dikonfigurasi.
+Dibangun dengan Rust dan berjalan sebagai satu binary tanpa runtime tambahan.
+
+## Daftar isi
+
+- [Ringkasan](#ringkasan)
+- [Fitur](#fitur)
+- [Command](#command)
+- [Cara kerja](#cara-kerja)
+- [Struktur repositori](#struktur-repositori)
+- [Prasyarat](#prasyarat)
+- [Menjalankan](#menjalankan)
+  - [Render](#render)
+  - [Docker](#docker)
+  - [Lokal (Windows)](#lokal-windows)
+  - [Build dari source](#build-dari-source)
+- [Konfigurasi](#konfigurasi)
+- [Health check](#health-check)
+- [Batasan](#batasan)
+- [Privasi dan keamanan](#privasi-dan-keamanan)
+- [Lisensi](#lisensi)
+- [Disclaimer](#disclaimer)
+
+## Ringkasan
+
+Bot terhubung ke WhatsApp Web, menyimpan pesan masuk di cache in-memory yang
+dibatasi jumlah dan umurnya, lalu memantau event revoke dan edit. Saat pesan
+dihapus, bot mencari salinan aslinya di cache dan mengirimkannya ke
+`TARGET_JID` beserta metadata pengirim, chat, dan waktu.
+
+Pada anti-delete, media diteruskan melalui `forward_message`, sehingga tidak
+perlu diunduh dan diunggah ulang. Cache pesan bersifat sementara, sedangkan
+sesi WhatsApp tetap tersimpan di SQLite (`DB_PATH`) dan bertahan setelah
+restart.
+
+## Fitur
+
+- **Anti-delete semua tipe pesan** — teks, gambar, video, audio, stiker,
+  dokumen, lokasi, live location, kontak, polling, event, panggilan, undangan
+  grup, produk, pesanan, invoice, pembayaran, tombol, daftar, template,
+  interaktif, reaksi, pin, album, dan tipe struktural lainnya.
+- **Anti-delete status WhatsApp** — status (`status@broadcast`) yang dihapus
+  diteruskan dengan judul khusus.
+- **Deteksi edit** — mendukung format lama dan format terenkripsi; cache
+  diperbarui dan notifikasi sebelum/sesudah dikirim.
+- **Notifikasi terstruktur** — menampilkan nama pengirim, nama grup atau chat
+  pribadi, waktu kirim, dan waktu hapus.
+- **Fallback teks** — tipe pesan yang tidak bisa di-forward dikirim sebagai
+  ringkasan teks, bukan dibuang.
+- **Command operasional** — `!ping`, `!stats`, `!help`, `!health`, `!version`,
+  `!antidelete`, `!cache`, dan `!rvo`.
+- **Kontrol akses** — command sensitif dapat dibatasi ke `OWNER_JID`;
+  non-owner diabaikan tanpa balasan.
+- **Perlindungan backlog** — command lama dari antrean offline diabaikan;
+  notifikasi backlog dibatasi dan dideduplikasi.
+- **Health check** — endpoint `GET /health` untuk monitoring dan Render.
+- **Sesi persisten** — login pairing code atau QR; sesi disimpan di SQLite.
+
+Panduan penggunaan lengkap tersedia di [`rust/bot/USAGE.md`](rust/bot/USAGE.md).
+
+## Command
+
+| Command | Akses | Fungsi |
+|---|---|---|
+| `!ping` | Publik | Membalas `Pong!` beserta latensi. |
+| `!stats` | Publik | Menampilkan uptime, RAM, dan ping. |
+| `!help` | Publik | Menampilkan daftar command. |
+| `!health` | Publik | Ringkasan status, cache, dan counter. |
+| `!version` | Publik | Menampilkan versi bot. |
+| `!antidelete` | Owner\* | Menampilkan status anti-delete. |
+| `!antidelete on` / `!antidelete off` | Owner\* | Mengaktifkan atau mematikan anti-delete. |
+| `!cache` | Owner\* | Menampilkan ukuran cache, TTL, dan RAM. |
+| `!rvo` | Owner\* | Membuka media view-once (image/video/audio); hasil dikirim ke `TARGET_JID`, bukan ke chat asal. |
+
+\* Owner-only jika `OWNER_JID` diset. Jika `OWNER_JID` kosong, command tersebut
+terbuka untuk semua orang. `!ping`, `!stats`, `!help`, `!health`, dan `!version`
+selalu publik. Non-owner yang menjalankan command owner diabaikan tanpa
+balasan.
+
+`!ping` dan `!stats` memiliki cooldown per pengirim+chat
+(`COMMAND_COOLDOWN_SECS`). Balasan command dihapus otomatis setelah
+`COMMAND_REPLY_TTL_SECS`, kecuali `!rvo` yang tidak pernah membalas di chat
+asal. Command dari backlog yang lebih tua dari `COMMAND_MAX_AGE_SECS`
+diabaikan.
+
+## Cara kerja
+
+1. **Cache** — setiap pesan masuk disimpan di memori dengan batas jumlah
+   (`CACHE_MAX`) dan umur (`CACHE_TTL_DAYS`). Entri tertua dibuang lebih dulu
+   (FIFO). Edit memperbarui entri dan memindahkannya ke urutan terbaru.
+2. **Revoke** — saat event "delete for everyone" diterima, bot mencocokkan ID
+   pesan dengan cache. Jika ditemukan, salinan dikirim ke `TARGET_JID` dengan
+   header "Pesan Dihapus".
+3. **Edit** — saat event edit diterima, entri cache diperbarui dan notifikasi
+   sebelum/sesudah dikirim. Edit dari akun bot sendiri diabaikan.
+4. **Media** — media diteruskan melalui `forward_message`; tipe yang tidak bisa
+   di-forward dikirim sebagai ringkasan teks.
+5. **Backlog** — pesan offline tetap diproses untuk anti-delete, tetapi command
+   lama dan notifikasi backlog dibatasi agar tidak membanjiri chat.
+
+## Struktur repositori
+
+```text
+.
+├── README.md
+├── LICENSE
+├── NOTICE
+├── Dockerfile.rust          # image Docker multi-stage
+├── docker-compose.yml       # deployment Docker dengan volume /data
+├── render.yaml              # blueprint Render Web Service
+├── update.sh / update.bat   # helper update untuk deployment Docker
+└── rust/bot/
+    ├── Cargo.toml
+    ├── Cargo.lock
+    ├── src/main.rs          # seluruh logika bot
+    ├── README.md            # ringkasan teknis
+    ├── USAGE.md             # panduan lengkap dan troubleshooting
+    └── run.bat              # launcher Windows
+```
+
+## Prasyarat
+
+- Akun WhatsApp yang akan dipakai bot. Nomor terpisah lebih aman agar sesi bot
+  tidak bercampur dengan akun pribadi.
+- Untuk deployment: Docker, atau akun Render.
+- Untuk build lokal: Rust stable. Di Windows, gunakan toolchain MSVC dan
+  Visual Studio Build Tools dengan workload C++.
+- Port HTTP yang dapat diakses untuk health check.
+
+## Menjalankan
+
+### Render
+
+Repositori menyertakan `render.yaml` yang mendefinisikan Web Service Docker
+dengan disk persisten 1 GB di `/data`.
+
+1. Push repositori ke GitHub.
+2. Di Render, buat **Blueprint** dan pilih repositori ini. Render akan membaca
+   `render.yaml`.
+3. Set variabel berikut di dashboard Render:
+   - `PAIR_PHONE` — nomor untuk login pairing code (disarankan untuk
+     deployment headless).
+   - `TARGET_JID` — chat tujuan notifikasi.
+   - `OWNER_JID` — opsional; batasi command sensitif ke nomor owner.
+4. Deploy, lalu pastikan `https://<service>.onrender.com/health` mengembalikan
+   status `ok`.
+
+Sesi WhatsApp disimpan di `/data/whatsapp.db`, sehingga tetap ada saat service
+di-restart atau di-deploy ulang.
+
+### Docker
+
+```bash
+docker compose up -d --build
+docker compose logs -f
+```
+
+Sesi disimpan di named volume `wa-data` yang di-mount ke `/data`. Atur
+`PAIR_PHONE`, `TARGET_JID`, dan `OWNER_JID` di environment host atau sesuaikan
+`docker-compose.yml` sebelum menjalankan compose.
+
+Untuk menghentikan service:
+
+```bash
+docker compose down
+```
+
+### Lokal (Windows)
+
+```bat
+cd rust\bot
+cargo build --release
+.\run.bat
+```
+
+`run.bat` menggunakan port `8787` dan `whatsapp.db` di folder `rust\bot`.
+Konfigurasi pribadi (`OWNER_JID`, `TARGET_JID`, dll.) disimpan di
+`run.local.bat`; file tersebut di-ignore git dan otomatis dipanggil oleh
+`run.bat`.
+
+Login dengan pairing code:
+
+```bat
+.\run.bat 6281234567890
+```
+
+`run.bat` menetapkan `CACHE_MAX=0` dan `CACHE_TTL_DAYS=0` (tanpa batas) untuk
+pemakaian lokal. Ubah nilai tersebut di `run.local.bat` jika ingin membatasi
+cache.
+
+### Build dari source
+
+```bash
+cd rust/bot
+cargo build --release
+cargo test
+```
+
+Menjalankan binary secara langsung:
+
+```bash
+PORT=8080 \
+PAIR_PHONE=6281234567890 \
+TARGET_JID=6281234567890@s.whatsapp.net \
+DB_PATH=./whatsapp.db \
+./target/release/wa-bot
+```
+
+Di Windows, set variabel lingkungan lewat PowerShell lalu jalankan
+`.\target\release\wa-bot.exe`, atau gunakan `run.bat`.
+
+## Konfigurasi
+
+| Variabel | Default | Keterangan |
+|---|---|---|
+| `PAIR_PHONE` | kosong → QR | Nomor untuk login pairing code (format internasional, angka saja). |
+| `TARGET_JID` | akun bot sendiri | Chat tujuan notifikasi, mis. `6281234567890@s.whatsapp.net`. |
+| `PORT` | `8080` | Port HTTP health check. |
+| `DB_PATH` | `whatsapp.db` | Lokasi file sesi SQLite. |
+| `OWNER_JID` | kosong = semua orang | JID yang boleh menjalankan `!antidelete`, `!cache`, dan `!rvo`; pisahkan dengan koma. |
+| `CACHE_MAX` | `500` | Jumlah maksimum pesan di cache; `0` = tanpa batas. |
+| `CACHE_TTL_DAYS` | `7` | Umur maksimum entri cache dalam hari; `0` = tanpa kedaluwarsa. |
+| `COMMAND_MAX_AGE_SECS` | `300` | Command lebih tua dari ini diabaikan. |
+| `COMMAND_COOLDOWN_SECS` | `5` | Cooldown `!ping`/`!stats` per pengirim+chat; `0` = nonaktif. |
+| `COMMAND_REPLY_TTL_SECS` | `30` | Balasan command dihapus setelah ini; `0` = tetap. |
+| `BACKLOG_MAX_AGE_HOURS` | `24` | Revoke backlog lebih tua dari ini dilewati; `0` = tanpa batas. |
+| `BACKLOG_MAX_NOTIFICATIONS` | `30` | Maksimum notifikasi backlog per startup; `0` = tanpa batas. |
+| `RUST_LOG` | kosong | Filter log `tracing`, mis. `info` atau `debug`. |
+
+Jika `TARGET_JID` tidak diset, notifikasi dikirim ke "pesan ke diri sendiri"
+akun yang dipairing. Tidak ada nomor tujuan yang di-hardcode di kode.
+
+`run.bat` menggunakan `PORT=8787`, `CACHE_MAX=0`, `CACHE_TTL_DAYS=0`, dan
+`RUST_LOG=warn` secara default. Nilai tersebut dapat di-override lewat
+`run.local.bat`.
+
+## Health check
+
+```bash
+curl http://127.0.0.1:8080/health
+```
+
+Contoh respons:
+
+```json
+{
+  "status": "ok",
+  "version": "1.0.0",
+  "uptime_secs": 38,
+  "cached_messages": 50,
+  "cache_max": 500,
+  "cache_ttl_days": 7,
+  "status_cached": 0,
+  "anti_delete_enabled": true,
+  "rss_mb": 33.48,
+  "captured": 50,
+  "recovered": 0,
+  "media_recovered": 0,
+  "revoked_ignored_self": 0,
+  "revoke_misses": 0,
+  "statuses_captured": 0,
+  "statuses_recovered": 0,
+  "commands_restricted": false,
+  "commands_skipped": 0,
+  "commands_denied": 0,
+  "commands_cooldown": 0,
+  "duplicates_ignored": 0,
+  "edits_captured": 0,
+  "edits_recovered": 0,
+  "edits_missed": 0,
+  "backlog_forwarded": 0,
+  "backlog_skipped": 0,
+  "send_failures": 0
+}
+```
+
+Endpoint mengembalikan `ok` selama proses bot hidup. Endpoint ini tidak
+memverifikasi koneksi WhatsApp; gunakan log dan counter `send_failures` untuk
+mendeteksi masalah pengiriman.
+
+| Field | Arti |
+|---|---|
+| `cached_messages` / `status_cached` | Jumlah entri di cache pesan/status saat ini. |
+| `captured` / `recovered` | Pesan yang masuk cache dan revoke yang berhasil diteruskan. |
+| `media_recovered` | Revoke media yang berhasil diteruskan. |
+| `revoked_ignored_self` | Revoke dari akun bot sendiri yang diabaikan. |
+| `revoke_misses` | Revoke yang tidak menemukan pesan aslinya di cache. |
+| `statuses_captured` / `statuses_recovered` | Status yang masuk cache dan berhasil dipulihkan. |
+| `edits_captured` / `edits_recovered` / `edits_missed` | Edit yang terdeteksi, berhasil dipulihkan, dan tidak menemukan parent. |
+| `commands_restricted` | `true` jika `OWNER_JID` diset. |
+| `commands_skipped` / `commands_denied` / `commands_cooldown` | Command yang dilewati karena backlog, akses, atau cooldown. |
+| `duplicates_ignored` | Revoke duplikat yang dilewati (mencegah notifikasi ganda). |
+| `backlog_forwarded` / `backlog_skipped` | Notifikasi backlog yang diteruskan atau dilewati. |
+| `send_failures` | Pengiriman notifikasi yang gagal. |
+
+Counter kumulatif bersifat monotonik sejak proses dimulai. Field cache,
+`uptime_secs`, dan `rss_mb` menunjukkan nilai saat ini.
+
+## Batasan
+
+- **Cache in-memory** — cache hilang saat bot restart. Pesan yang masuk sebelum
+  restart lalu dihapus setelah restart tidak dapat dipulihkan.
+- **Kapasitas cache** — pada grup ramai, pesan lama dapat terbuang sebelum
+  sempat dihapus. Naikkan `CACHE_MAX` bila diperlukan. Eviction bersifat FIFO.
+- **Edit** — hanya dapat dipulihkan jika pesan aslinya masih ada di cache.
+- **Media** — diteruskan melalui `forward_message`. Jika gagal, bot mengirim
+  pesan peringatan alih-alih media.
+- **Nama pengirim** — menggunakan push name WhatsApp. Nama kontak yang tersimpan
+  di buku telepon tidak tersedia melalui library.
+- **Newsletter/channel** — diabaikan karena tidak memiliki nilai anti-delete.
+- **Command lama** — `!yt`, `!ig`, `!sticker`, `!ocr`, `!jarvis`, dan command
+  lain dari bot Node sebelumnya belum tersedia.
+
+## Privasi dan keamanan
+
+- Cache anti-delete berada di RAM. SQLite (`DB_PATH`) adalah store sesi/protokol
+  milik library WhatsApp, bukan cache pesan anti-delete.
+- Notifikasi berisi konten pesan yang dihapus dan dikirim ke `TARGET_JID`.
+  Pastikan tujuan tersebut tepercaya.
+- Gunakan `OWNER_JID` untuk membatasi `!antidelete`, `!cache`, dan `!rvo`.
+  Non-owner diabaikan tanpa balasan.
+- Tidak ada nomor tujuan yang di-hardcode. Jika `TARGET_JID` kosong, notifikasi
+  dikirim ke akun bot sendiri.
+- Gunakan bot hanya pada chat yang Anda miliki atau yang telah memberikan izin.
+
+## Lisensi
+
+Dirilis di bawah [Apache License 2.0](LICENSE). Copyright 2026 Velubby.
+
+Lihat [NOTICE](NOTICE) untuk informasi atribusi.
+
+## Disclaimer
+
+Proyek ini disediakan untuk penggunaan edukatif, arsip, administratif, dan/atau
+penggunaan lain yang sah dan telah mendapat izin. Penulis tidak bertanggung
+jawab atas penyalahgunaan, pelanggaran privasi, atau konsekuensi hukum yang
+timbul. Gunakan hanya di lingkungan yang Anda miliki atau yang telah memberikan
+izin eksplisit, serta patuhi hukum dan ketentuan platform yang berlaku.

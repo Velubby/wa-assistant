@@ -1,0 +1,30 @@
+services:
+  wa-bot:
+    build:
+      context: .
+      dockerfile: Dockerfile.rust
+    container_name: wa-bot
+    restart: always
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      - PORT=8080
+      - DB_PATH=/data/whatsapp.db
+      - RUST_LOG=info
+      - CACHE_MAX=500
+      - CACHE_TTL_DAYS=7
+      # Tanpa nilai di host = tidak dikirim (QR code). Isi untuk pairing code.
+      - PAIR_PHONE
+      # Kosong/tidak diset = notifikasi ke akun bot sendiri.
+      - TARGET_JID
+      # JID yang boleh menjalankan !antidelete, !cache, dan !rvo (pisahkan koma).
+      # Kosong/tidak diset = semua orang.
+      - OWNER_JID
+      # Cooldown !ping/!stats dan umur balasan command.
+      - COMMAND_COOLDOWN_SECS=5
+      - COMMAND_REPLY_TTL_SECS=30
+    volumes:
+      - wa-data:/data
+
+volumes:
+  wa-data:

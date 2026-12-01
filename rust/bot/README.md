@@ -1,0 +1,99 @@
+# wa-bot — WhatsApp anti-delete bot
+
+Bot anti-delete WhatsApp yang berjalan sebagai binary mandiri.
+
+## What it does
+
+- Connects to WhatsApp Web via [`whatsapp-rust`](https://crates.io/crates/whatsapp-rust)
+  with a SQLite store (`SqliteStore`), so the session survives restarts.
+- Logs in with a pairing code when `PAIR_PHONE` is set, otherwise prints a QR code.
+- Caches incoming messages in a bounded in-memory map (500 entries, 7-day TTL,
+  true FIFO eviction; edits refresh the entry and its recency).
+- Recognises every WhatsApp message type it receives: text, image, video, audio,
+  sticker, document, location, live location, contact, poll, event, group
+  invite, product, order, invoice, payment, buttons, list, template,
+  interactive, reaction, pin, album, and status.
+- Intercepts `ProtocolMessage` `REVOKE` events, ignores revokes by the bot
+  itself, looks the original up in the cache, and forwards a copy with a
+  "message deleted" header to `TARGET_JID`.
+- Intercepts `MESSAGE_EDIT` events (legacy and secret-encrypted), refreshes the
+  cached parent, and sends a before/after notification when anti-delete is on.
+- Serves `GET /health` on `0.0.0.0:$PORT` for Render Web Services.
+- `!antidelete on|off` toggles the feature at runtime (default: on).
+- `!ping` replies with latency; `!stats` shows uptime, RAM, and ping.
+  `!help`, `!health`, and `!version` are also public. All five are open to
+  everyone, even when `OWNER_JID` is set.
+- Public `!ping`/`!stats` have a per-sender+chat cooldown
+  (`COMMAND_COOLDOWN_SECS`), and command replies are revoked after
+  `COMMAND_REPLY_TTL_SECS`.
+- `!cache` shows cache size, TTL, and RAM (owner-only, like `!antidelete`).
+- `!rvo` sends revealed view-once media to the private chat, not the group. It
+  never replies in the source chat, whether it succeeds or fails.
+- Commands older than `COMMAND_MAX_AGE_SECS` (default 300) are ignored, so
+  the offline backlog replayed on reconnect cannot trigger stale commands.
+  Anti-delete still processes offline messages.
+- When `OWNER_JID` is set (comma-separated), only those JIDs (and the bot's own
+  account) may run `!antidelete`, `!cache`, and `!rvo`; everyone else is ignored
+  silently.
+- Sender names use the WhatsApp push name; the library exposes no private-chat
+  contact store, so saved contact names are unavailable.
+- Backlog notifications are capped per startup (`BACKLOG_MAX_NOTIFICATIONS`)
+  and older than `BACKLOG_MAX_AGE_HOURS`; redelivered revokes are deduplicated
+  with a small FIFO+TTL set.
+- `/health` exposes counters for skipped/denied/cooldown commands, duplicates,
+  edits, backlog, and send failures.
+
+## Build
+
+```sh
+cargo build --release
+cargo test
+```
+
+Windows needs the MSVC toolchain (`rustup default stable-msvc` plus VS Build
+Tools with the C++ workload); SQLite is compiled from source via the `bundled`
+feature, so no system `sqlite3.lib` is required.
+
+## Run
+
+```sh
+PORT=8080 \
+PAIR_PHONE=6281234567890 \
+TARGET_JID=6281234567890@s.whatsapp.net \
+DB_PATH=/data/whatsapp.db \
+RUST_LOG=info \
+./target/release/wa-bot
+```
+
+| Variable | Meaning |
+|---|---|
+| `PAIR_PHONE` | Phone number for pairing-code login (digits, international). Omit to use a QR code. |
+| `TARGET_JID` | Chat that receives anti-delete notifications. If unset, notifications go to this bot's own account ("message yourself"). Never defaults to a hardcoded number. |
+| `PORT` | HTTP health-check port (default `8080`). |
+| `DB_PATH` | SQLite file holding the WhatsApp session (default `whatsapp.db`). |
+| `OWNER_JID` | Comma-separated JIDs allowed to run `!antidelete`, `!cache`, and `!rvo`. Empty = anyone (legacy). `!ping`/`!stats`/`!help`/`!health`/`!version` are always public. |
+| `COMMAND_MAX_AGE_SECS` | Commands older than this are ignored (default `300`). |
+| `COMMAND_COOLDOWN_SECS` | Per-sender+chat cooldown for `!ping`/`!stats` (default `5`, `0` = off). |
+| `COMMAND_REPLY_TTL_SECS` | Command replies are revoked after this many seconds (default `30`, `0` = keep). |
+| `BACKLOG_MAX_AGE_HOURS` | Backlog revokes older than this are dropped (default `24`, `0` = no limit). |
+| `BACKLOG_MAX_NOTIFICATIONS` | Max backlog notifications per startup (default `30`, `0` = no limit). |
+| `RUST_LOG` | `tracing` filter, e.g. `info` or `debug`. |
+
+## Deploy on Render
+
+`render.yaml` in the repository root defines a Docker Web Service built from
+`Dockerfile.rust`, with a 1 GB disk mounted at `/data` so the WhatsApp session
+persists. Set `PAIR_PHONE` and `TARGET_JID` as secret/synced env vars.
+
+## Scope
+
+This binary implements the anti-delete core plus `!antidelete`, `!ping`,
+`!stats`, `!help`, `!health`, `!version`, `!cache`, and `!rvo`, plus
+edited-message detection. The old Node.js bot has been removed from this
+repository — the former JavaScript commands (downloaders, stickers, OCR,
+Jarvis AI) are **not** ported yet. See [USAGE.md](USAGE.md) for the full
+feature list, configuration, and known limitations.
+
+## License
+
+Apache License 2.0. See [LICENSE](../../LICENSE) and [NOTICE](../../NOTICE).

@@ -1,0 +1,378 @@
+# Cara pakai `wa-bot`
+
+Bot ini **hanya** berisi fitur anti-delete. Semua command lama dari bot Node
+(`!yt`, `!ig`, `!sticker`, `!ocr`, `!jarvis`, dst.) belum diport.
+
+---
+
+## 1. Fitur yang tersedia
+
+| Fitur | Status |
+|---|---|
+| Menangkap pesan masuk ke cache | ✅ |
+| Anti-delete: teks + media via CDN relay (tanpa re-upload) | ✅ |
+| Anti-delete **status WhatsApp** (`status@broadcast`) | ✅ |
+| Nama grup asli di notifikasi | ✅ |
+| `!antidelete on` / `off` | ✅ |
+| `!stats` — uptime, RAM, dan ping | ✅ |
+| `!ping` — balas Pong + latency | ✅ |
+| `!help` — daftar command | ✅ |
+| `!health` — ringkasan status & counter | ✅ |
+| `!version` — versi bot | ✅ |
+| `!cache` — ukuran cache (khusus owner) | ✅ |
+| `!rvo` — buka media view once (download + re-upload), hasil ke chat pribadi | ✅ image, video, audio |
+| Deteksi pesan diedit + notifikasi sebelum/sesudah | ✅ |
+| Semua tipe pesan dikenali (lokasi, kontak, polling, tombol, dll.) | ✅ |
+| `!ping`, `!stats`, `!help`, `!health`, `!version` terbuka untuk semua | ✅ |
+| `!antidelete`, `!cache` & `!rvo` hanya untuk `OWNER_JID` (opsional) | ✅ |
+| `!rvo` stealth: tanpa balasan di chat asal | ✅ |
+| Cooldown command publik + balasan command dihapus otomatis | ✅ |
+| Guard backlog: command lama diabaikan, notifikasi dibatasi | ✅ |
+| Dedup notifikasi saat offline drain terputus | ✅ |
+| Endpoint `GET /health`: uptime, RAM (RSS), dan counter | ✅ |
+| Login pairing code / QR, sesi tersimpan di SQLite | ✅ |
+| Cache tanpa batas (`CACHE_MAX=0`, `CACHE_TTL_DAYS=0`) | ✅ opsional |
+| Skip newsletter/channel (tanpa nilai anti-delete) | ✅ |
+| Command lain (downloader, stiker, OCR, Jarvis) | ❌ |
+
+---
+
+## 2. Menjalankan
+
+### Lokal (Windows)
+
+```bat
+cd C:\ivan-dev\wa-assistant\rust\bot
+.\run.bat
+```
+
+`run.bat` akan:
+
+- memakai port `8787` (bisa diubah lewat `PORT`),
+- memakai `whatsapp.db` di folder itu sebagai sesi,
+- mencetak QR **hanya kalau belum pernah pairing**.
+
+### Konfigurasi pribadi (`run.local.bat`)
+
+`run.bat` otomatis memanggil `run.local.bat` kalau file itu ada. File tersebut
+sudah masuk `.gitignore`, jadi aman untuk menyimpan nomor asli.
+
+```bat
+rem isi run.local.bat
+set OWNER_JID=6281234567890@s.whatsapp.net
+set TARGET_JID=6281234567890@s.whatsapp.net
+```
+
+Jangan menambahkan `setlocal` di `run.local.bat` — variabel harus terbaca oleh
+`run.bat`.
+
+Pairing code (tanpa scan QR):
+
+```bat
+.\run.bat 6281234567890
+```
+
+### Konfigurasi lewat environment
+
+| Variable | Default | Arti |
+|---|---|---|
+| `PORT` | `8080` (`run.bat`: `8787`) | Port HTTP health check |
+| `TARGET_JID` | **nomor akun bot sendiri** | Tujuan notifikasi, format `628xx@s.whatsapp.net` |
+| `PAIR_PHONE` | kosong → QR | Nomor untuk login pairing code |
+| `DB_PATH` | `whatsapp.db` | Lokasi file sesi SQLite |
+| `CACHE_MAX` | `500` | Jumlah pesan maksimum di cache (lihat §4) |
+| `CACHE_TTL_DAYS` | `7` | Umur maksimum entri cache, dalam hari |
+| `COMMAND_MAX_AGE_SECS` | `300` | Command lebih tua dari ini diabaikan (backlog offline) |
+| `COMMAND_COOLDOWN_SECS` | `5` | Jeda minimum antar `!ping`/`!stats` dari pengirim yang sama (`0` = nonaktif) |
+| `COMMAND_REPLY_TTL_SECS` | `30` | Balasan command dihapus otomatis setelah ini (`0` = tetap) |
+| `OWNER_JID` | kosong = semua orang | Daftar JID yang boleh menjalankan `!antidelete`, `!cache`, dan `!rvo`, pisahkan koma |
+| `BACKLOG_MAX_AGE_HOURS` | `24` | Revoke lebih tua dari ini tidak diteruskan (`0` = tanpa batas) |
+| `BACKLOG_MAX_NOTIFICATIONS` | `30` | Maks notifikasi backlog per startup (`0` = tanpa batas) |
+| `RUST_LOG` | kosong (`run.bat`: `warn`) | `info` untuk melihat log koneksi |
+
+Contoh mengirim notifikasi ke nomor lain — isi di `run.local.bat`:
+
+```bat
+set TARGET_JID=6281234567890@s.whatsapp.net
+```
+
+> Kalau `TARGET_JID` tidak diset, notifikasi masuk ke **"pesan ke diri sendiri"**
+> akun yang dipairing. Tidak ada nomor hardcoded di kode.
+
+---
+
+## 3. Command
+
+Bot memproses command berikut (tidak peka huruf besar/kecil):
+
+| Perintah | Efek |
+|---|---|
+| `!stats` | Balas uptime, RAM, dan ping |
+| `!ping` | Balas `Pong!` + latency |
+| `!help` | Daftar command yang tersedia |
+| `!health` | Ringkasan status, cache, dan counter |
+| `!version` | Versi bot |
+| `!cache` | Ukuran cache, TTL, dan RAM (khusus owner) |
+| `!antidelete` | Balas status anti-delete sekarang |
+| `!antidelete on` | Nyalakan anti-delete |
+| `!antidelete off` | Matikan anti-delete |
+| `!antidelete 1` / `true` / `enable` | Sama dengan `on` |
+| `!antidelete 0` / `false` / `disable` | Sama dengan `off` |
+| `!rvo` (reply pesan view once) | Download media view once, upload ulang dengan kunci bot, kirim ke chat pribadi — tanpa balasan di chat asal |
+
+Balasan command publik (`!ping`, `!stats`, `!help`, `!health`, `!version`)
+dihapus otomatis setelah `COMMAND_REPLY_TTL_SECS` detik. `!antidelete` dan
+`!cache` juga memakai mekanisme yang sama. `!rvo` tidak pernah membalas.
+
+Contoh:
+
+```
+!antidelete        → 🛡️ Anti-Delete
+                     Status: ✅ Aktif
+                     Ubah: !antidelete on | !antidelete off
+!antidelete off    → 🛡️ Anti-delete: ⛔ Nonaktif
+!stats             → 📊 Statistik Bot
+                     ⏱️ Uptime: 1m 23s
+                     💾 RAM: 32.3 MB
+                     📡 Ping: 1 ms
+!ping              → 🏓 Pong!
+                     ⚡ Respon: 1 ms
+```
+
+### Keamanan command
+
+`!ping`, `!stats`, `!help`, `!health`, dan `!version` **selalu terbuka untuk
+semua orang**, termasuk saat `OWNER_JID` diset.
+
+Kalau `OWNER_JID` diset, hanya JID tersebut (dan akun bot sendiri) yang boleh
+menjalankan `!antidelete`, `!cache`, dan `!rvo`. Pesan dari nomor lain diabaikan
+**tanpa balasan** (stealth), termasuk kalau format command-nya salah.
+
+```bat
+set OWNER_JID=628111@s.whatsapp.net
+rem beberapa owner sekaligus:
+set OWNER_JID=628111@s.whatsapp.net,628222@s.whatsapp.net
+```
+
+Kalau `OWNER_JID` kosong, semua orang bisa menjalankan `!antidelete`, `!cache`,
+dan `!rvo` — bot menulis peringatan di log saat startup.
+
+`!ping` dan `!stats` punya cooldown per pengirim+chat (`COMMAND_COOLDOWN_SECS`,
+default 5 detik). Command yang masuk saat cooldown aktif diabaikan tanpa balasan,
+supaya satu orang tidak membanjiri grup. Command owner tidak dibatasi.
+
+### Command dari backlog offline
+
+Saat bot mati, WhatsApp menahan pesan yang masuk lalu mengirimnya begitu bot
+connect lagi. Command dari backlog yang lebih tua dari `COMMAND_MAX_AGE_SECS`
+(default 300 detik) **diabaikan**, supaya `!antidelete off` atau `!rvo` lama
+tidak tereksekusi saat startup. Anti-delete tetap memproses pesan offline
+tersebut, jadi pesan yang dihapus saat bot mati masih bisa ditangkap.
+
+Notifikasi anti-delete dari backlog juga dibatasi supaya tidak membanjiri chat:
+
+- Revoke lebih tua dari `BACKLOG_MAX_AGE_HOURS` (default 24 jam) tidak diteruskan.
+- Maksimal `BACKLOG_MAX_NOTIFICATIONS` (default 30) notifikasi backlog per
+  startup; sisanya dilewati dan bot mengirim satu pesan peringatan.
+- Revoke yang dikirim ulang karena offline drain terputus tidak menghasilkan
+  notifikasi ganda.
+
+### Catatan `!rvo`
+
+- Harus **reply** pesan view once (bukan kirim biasa).
+- Mendukung wrapper `viewOnceMessageV2`, `viewOnceMessageV2Extension`, legacy
+  `viewOnceMessage`, dan `ephemeralMessage`, untuk image/video/audio.
+- Media diunduh pakai kunci asli lalu di-upload ulang dengan kunci bot —
+  jadi butuh bandwidth dan sedikit RAM (proses, bukan disimpan).
+- Hasil media dikirim ke `TARGET_JID` (atau chat sendiri kalau belum diset),
+  bukan ke grup tempat command diketik.
+- **Tidak ada balasan apa pun di chat asal**, baik berhasil maupun gagal.
+  Kalau metadata tidak lengkap atau proses gagal, penyebabnya hanya dicatat
+  di log bot.
+
+---
+
+## 4. Cara kerja anti-delete
+
+1. Setiap pesan masuk disimpan ke cache **in-memory**:
+   - maksimal **`CACHE_MAX` pesan** (default 500; entri tertua dibuang lebih
+     dulu / FIFO),
+   - kedaluwarsa **`CACHE_TTL_DAYS` hari** (default 7),
+   - pesan yang diedit memperbarui entri lama dan dipindah ke urutan terbaru
+     supaya tidak cepat terbuang.
+2. Saat ada event *revoke* ("hapus untuk semua orang"), bot mencari pesan aslinya
+   di cache lalu mengirim salinannya ke tujuan.
+3. Revoke yang dilakukan oleh akun bot sendiri **diabaikan** (tidak memicu notifikasi).
+4. Saat ada **edit** pesan, bot memperbarui cache lalu mengirim notifikasi
+   sebelum/sesudah (kalau anti-delete aktif). Edit dari akun bot sendiri
+   diabaikan.
+
+Tipe pesan yang dikenali: teks, gambar, video, audio, stiker, dokumen, lokasi,
+live location, kontak, polling, vote polling, acara, panggilan, undangan grup,
+produk, pesanan, invoice, pembayaran, tombol, daftar, template, interaktif,
+reaksi, pin, keep, album, undangan channel, dan status. Tipe media/struktural
+diteruskan dengan `forward_message`; tipe yang tidak bisa di-forward dikirim
+sebagai notifikasi teks berisi ringkasannya.
+
+Format notifikasi yang dikirim:
+
+```
+🗑️ *Pesan Dihapus!*
+━━━━━━━━━━━━━━━
+👤 Dari: <nama pengirim>
+📍 Di: Grup | Chat Pribadi
+📤 Dikirim: 25/11/2026 18:30:00
+🗑️ Dihapus: 25/11/2026 18:31:12
+
+💬 <isi pesan>
+```
+
+Notifikasi edit memakai format:
+
+```
+✏️ *Pesan Diedit!*
+━━━━━━━━━━━━━━━
+👤 Dari: <nama pengirim>
+📍 Di: Grup | Chat Pribadi
+📤 Dikirim: 25/11/2026 18:30:00
+✏️ Diedit: 25/11/2026 18:31:12
+
+📝 *Sebelum:*
+<isi lama>
+
+📝 *Sesudah:*
+<isi baru>
+```
+
+Semua waktu memakai zona **Asia/Jakarta (WIB)**.
+
+Nama pengirim memakai **push name** WhatsApp. Library tidak menyediakan toko
+kontak untuk chat pribadi, jadi nama kontak yang tersimpan di buku telepon
+tidak bisa dibaca; kalau push name kosong, bot memakai nomor telepon.
+
+### Batasan penting
+
+- **Cache hilang saat bot restart.** Pesan yang masuk sebelum restart lalu
+  dihapus setelah restart tidak akan tertangkap.
+- **Jumlah pesan terbatas (`CACHE_MAX`).** Di grup ramai, pesan lama bisa
+  terbuang sebelum sempat dihapus. Naikkan `CACHE_MAX` kalau perlu (lihat §7).
+  Eviction sekarang benar-benar FIFO berdasarkan urutan masuk, bukan memilih
+  kunci `HashMap` secara acak.
+- **Nama grup** diambil dari metadata grup; kalau gagal dibaca, tampil `Grup`.
+- **Nama pengirim** memakai push name WhatsApp; nama kontak tersimpan tidak
+  tersedia dari library. Kalau push name kosong, nomor telepon yang dipakai.
+- **Media diteruskan lewat `forward_message`.** Library me-relay blob CDN asli,
+  jadi tidak ada download/re-upload (raman RAM & bandwidth). Kalau forward gagal,
+  bot mengirim pesan peringatan sebagai gantinya.
+- **Edit hanya bisa dipulihkan kalau pesan aslinya masih di cache.** Kalau parent
+  sudah terbuang/kedaluwarsa, edit dihitung sebagai `edits_missed`.
+- **Balasan command dihapus otomatis** setelah `COMMAND_REPLY_TTL_SECS`; ini
+  berlaku juga untuk balasan `!antidelete` dan `!cache`.
+- **Status WhatsApp tidak dibuang.** Status masuk ke cache terpisah (maks. 500)
+  dan notifikasinya memakai judul `🗑️ *Status Dihapus!*` + `📍 Di: Status`.
+- **Newsletter/channel diabaikan** supaya tidak memenuhi cache.
+
+---
+
+## 5. Health check
+
+```
+GET http://127.0.0.1:8787/health
+```
+
+```json
+{
+  "status": "ok",
+  "version": "1.0.0",
+  "uptime_secs": 38,
+  "cached_messages": 50,
+  "cache_max": 500,
+  "cache_ttl_days": 7,
+  "status_cached": 0,
+  "anti_delete_enabled": true,
+  "rss_mb": 33.48,
+  "captured": 50,
+  "recovered": 0,
+  "media_recovered": 0,
+  "revoked_ignored_self": 0,
+  "revoke_misses": 0,
+  "statuses_captured": 0,
+  "statuses_recovered": 0,
+  "commands_restricted": true,
+  "commands_skipped": 0,
+  "commands_denied": 0,
+  "commands_cooldown": 0,
+  "duplicates_ignored": 0,
+  "edits_captured": 0,
+  "edits_recovered": 0,
+  "edits_missed": 0,
+  "backlog_forwarded": 0,
+  "backlog_skipped": 0,
+  "send_failures": 0
+}
+```
+
+| Field | Arti |
+|---|---|
+| `version` | Versi binary |
+| `uptime_secs` | Detik sejak bot start |
+| `rss_mb` | RAM fisik yang dipakai proses (resident set size) |
+| `cached_messages` / `cache_max` / `cache_ttl_days` | Isi dan batas cache pesan |
+| `status_cached` | Jumlah status di cache terpisah (maks. 500) |
+| `captured` | Total pesan yang pernah masuk & disimpan |
+| `recovered` | Total pesan dihapus yang berhasil diteruskan |
+| `media_recovered` | Bagian dari `recovered` yang berupa media |
+| `revoked_ignored_self` | Revoke oleh akun bot sendiri yang diabaikan |
+| `revoke_misses` | Revoke yang tidak ketemu di cache (misal pesan sebelum start / sudah terbuang) |
+| `commands_restricted` | `true` = `OWNER_JID` diset, command owner dibatasi |
+| `commands_skipped` / `commands_denied` | Command backlog lama / dari non-owner yang diabaikan |
+| `commands_cooldown` | Command publik yang diabaikan karena cooldown |
+| `duplicates_ignored` | Revoke duplikat yang tidak dinotifikasi ulang |
+| `edits_captured` / `edits_recovered` / `edits_missed` | Edit yang memperbarui cache / dinotifikasi / parent-nya sudah tidak ada |
+| `backlog_forwarded` / `backlog_skipped` | Notifikasi backlog yang diteruskan / dilewati |
+| `send_failures` | Kegagalan kirim notifikasi |
+
+---
+
+## 6. Troubleshooting
+
+| Gejala | Penyebab / solusi |
+|---|---|
+| `Only one usage of each socket address` | Port dipakai proses lain — set `PORT` lain, mis. `set PORT=8788` |
+| Notifikasi tidak muncul | Jendela/terminal bot tertutup, atau pesan dikirim sebelum bot start |
+| Notifikasi masuk ke nomor sendiri | Normal kalau `TARGET_JID` belum diset |
+| QR tidak terbaca | Perbesar font console (Properties → Font → Consolas 16) atau pakai pairing code |
+| Diminta pairing terus | `whatsapp.db` hilang/terhapus — pair ulang |
+| Media gagal tampil | Batasan yang sudah diketahui (lihat §4) |
+
+Untuk melihat log koneksi:
+
+```bat
+set RUST_LOG=info
+.\run.bat
+```
+
+---
+
+## 7. Menyetel ukuran cache
+
+Default `CACHE_MAX=500` dipilih supaya RAM tetap kecil di Render 512 MB.
+Satu entri hanya menyimpan **protobuf pesan** (teks, caption, id media) — bukan
+berkas medianya — jadi kira-kira **1–3 KB per entri**:
+
+| `CACHE_MAX` | Perkiraan RAM | Cocok untuk |
+|---|---|---|
+| 500 (default) | ~1–2 MB | chat pribadi / grup kecil |
+| 2.000 | ~3–6 MB | grup aktif |
+| 10.000 | ~15–30 MB | grup sangat ramai |
+
+Naikkan kalau grup kamu ramai dan pesan sering terhapus lebih lambat dari laju
+pesan masuk:
+
+```bat
+set CACHE_MAX=2000
+set CACHE_TTL_DAYS=7
+.\run.bat
+```
+
+Angka ini hanya perkiraan; pantau lewat `cached_messages` di `/health`.

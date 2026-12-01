@@ -1,0 +1,35 @@
+# Render blueprint untuk WhatsApp anti-delete bot.
+services:
+  - type: web
+    name: wa-bot
+    runtime: docker
+    dockerfilePath: ./Dockerfile.rust
+    dockerContext: .
+    plan: starter
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: 8080
+      # WhatsApp number that receives the anti-delete notifications.
+      - key: TARGET_JID
+        sync: false
+      # Phone number used for pairing-code login (international format, digits only).
+      - key: PAIR_PHONE
+        sync: false
+      # JID(s) allowed to run !antidelete, !cache and !rvo, comma-separated. Empty = anyone.
+      - key: OWNER_JID
+        sync: false
+      # Public !ping/!stats cooldown per sender+chat, in seconds (0 = off).
+      - key: COMMAND_COOLDOWN_SECS
+        value: 5
+      # Command replies are revoked after this many seconds (0 = keep).
+      - key: COMMAND_REPLY_TTL_SECS
+        value: 30
+      - key: DB_PATH
+        value: /data/whatsapp.db
+      - key: RUST_LOG
+        value: info
+    disk:
+      name: wa-data
+      mountPath: /data
+      sizeGB: 1

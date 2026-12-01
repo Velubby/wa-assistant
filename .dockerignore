@@ -1,0 +1,28 @@
+# Build context butuh Cargo.toml, Cargo.lock, rust/bot/src, LICENSE, dan NOTICE
+.git/
+.github/
+.gitignore
+.dockerignore
+.vscode/
+.idea/
+.agents/
+
+# Sesi & kredensial — jangan sampai masuk image
+auth_info/
+auth_info_baileys/
+session/
+whatsapp.db*
+baileys_store.json
+config.json
+.env
+.env.*
+
+# Artefak build & file lokal
+node_modules/
+rust/*/target/
+**/*.rs.bk
+*.log
+tmp/
+logs/
+coverage/
+dist/
