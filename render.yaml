@@ -19,6 +19,19 @@ services:
       # JID(s) allowed to run !antidelete, !cache and !rvo, comma-separated. Empty = anyone.
       - key: OWNER_JID
         sync: false
+      # Optional Discord webhook archive. When set, deleted media is downloaded
+      # and uploaded to Discord; WhatsApp receives a text notification only.
+      - key: DISCORD_WEBHOOK_URL
+        sync: false
+      # Max archived file size in MB (Discord free tier: 20 MB as of Aug 2026).
+      - key: DISCORD_MAX_FILE_MB
+        value: 20
+      # Also archive deleted status media (default false).
+      - key: DISCORD_INCLUDE_STATUS
+        value: "false"
+      # Forward media to WhatsApp when the Discord archive fails (default true).
+      - key: DISCORD_FALLBACK_FORWARD
+        value: "true"
       # Public !ping/!stats cooldown per sender+chat, in seconds (0 = off).
       - key: COMMAND_COOLDOWN_SECS
         value: 5

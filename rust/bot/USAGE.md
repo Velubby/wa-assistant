@@ -11,6 +11,7 @@ Bot ini **hanya** berisi fitur anti-delete. Semua command lama dari bot Node
 |---|---|
 | Menangkap pesan masuk ke cache | ✅ |
 | Anti-delete: teks + media via CDN relay (tanpa re-upload) | ✅ |
+| Arsip media ke Discord (download + upload, WhatsApp hanya teks) | ✅ opsional |
 | Anti-delete **status WhatsApp** (`status@broadcast`) | ✅ |
 | Nama grup asli di notifikasi | ✅ |
 | `!antidelete on` / `off` | ✅ |
@@ -86,6 +87,10 @@ Pairing code (tanpa scan QR):
 | `COMMAND_COOLDOWN_SECS` | `5` | Jeda minimum antar `!ping`/`!stats` dari pengirim yang sama (`0` = nonaktif) |
 | `COMMAND_REPLY_TTL_SECS` | `30` | Balasan command dihapus otomatis setelah ini (`0` = tetap) |
 | `OWNER_JID` | kosong = semua orang | Daftar JID yang boleh menjalankan `!antidelete`, `!cache`, dan `!rvo`, pisahkan koma |
+| `DISCORD_WEBHOOK_URL` | kosong = nonaktif | URL webhook Discord untuk arsip media; simpan sebagai secret |
+| `DISCORD_MAX_FILE_MB` | `20` | Batas ukuran file arsip (Discord free tier 20 MB per Agustus 2026) |
+| `DISCORD_INCLUDE_STATUS` | `false` | Ikut mengarsipkan media status yang dihapus |
+| `DISCORD_FALLBACK_FORWARD` | `true` | Teruskan media ke WhatsApp kalau arsip Discord gagal |
 | `BACKLOG_MAX_AGE_HOURS` | `24` | Revoke lebih tua dari ini tidak diteruskan (`0` = tanpa batas) |
 | `BACKLOG_MAX_NOTIFICATIONS` | `30` | Maks notifikasi backlog per startup (`0` = tanpa batas) |
 | `RUST_LOG` | kosong (`run.bat`: `warn`) | `info` untuk melihat log koneksi |
@@ -190,6 +195,25 @@ Notifikasi anti-delete dari backlog juga dibatasi supaya tidak membanjiri chat:
   Kalau metadata tidak lengkap atau proses gagal, penyebabnya hanya dicatat
   di log bot.
 
+### Catatan arsip Discord
+
+Kalau `DISCORD_WEBHOOK_URL` diset, media yang dihapus **tidak** diteruskan ke
+WhatsApp. Bot mengunduh file asli dari CDN WhatsApp, mengunggahnya ke Discord,
+lalu mengirim satu notifikasi teks ke `TARGET_JID`.
+
+- Buat webhook di **Discord → Server Settings → Integrations → Webhooks**.
+  Gunakan channel privat; isi media dan metadata chat akan tersimpan di sana.
+- Webhook adalah secret. Jangan commit URL-nya ke Git.
+- Mendukung gambar, video, audio, dokumen, dan stiker. Batas default 20 MB
+  (`DISCORD_MAX_FILE_MB`), mengikuti limit upload Discord free tier.
+- Arsip berjalan di background dengan antrean terbatas, retry untuk `429`/`5xx`,
+  dan timeout. Kalau gagal atau file terlalu besar, bot mengirim peringatan lalu
+  meneruskan media ke WhatsApp (`DISCORD_FALLBACK_FORWARD=true`).
+- `DISCORD_INCLUDE_STATUS=true` ikut mengarsipkan media status.
+- `!rvo` **tidak** dikirim ke Discord; hasilnya tetap hanya ke chat pribadi.
+- Antrean arsip ada di memori. Job yang belum selesai hilang kalau bot restart.
+  Discord bukan backup permanen tanpa batas.
+
 ---
 
 ## 4. Cara kerja anti-delete
@@ -210,9 +234,10 @@ Notifikasi anti-delete dari backlog juga dibatasi supaya tidak membanjiri chat:
 Tipe pesan yang dikenali: teks, gambar, video, audio, stiker, dokumen, lokasi,
 live location, kontak, polling, vote polling, acara, panggilan, undangan grup,
 produk, pesanan, invoice, pembayaran, tombol, daftar, template, interaktif,
-reaksi, pin, keep, album, undangan channel, dan status. Tipe media/struktural
-diteruskan dengan `forward_message`; tipe yang tidak bisa di-forward dikirim
-sebagai notifikasi teks berisi ringkasannya.
+reaksi, pin, keep, album, undangan channel, dan status. Kalau Discord diset,
+media diarsipkan ke Discord; tanpa Discord, tipe media/struktural diteruskan
+dengan `forward_message`. Tipe yang tidak bisa di-forward dikirim sebagai
+notifikasi teks berisi ringkasannya.
 
 Format notifikasi yang dikirim:
 
@@ -262,8 +287,13 @@ tidak bisa dibaca; kalau push name kosong, bot memakai nomor telepon.
 - **Nama pengirim** memakai push name WhatsApp; nama kontak tersimpan tidak
   tersedia dari library. Kalau push name kosong, nomor telepon yang dipakai.
 - **Media diteruskan lewat `forward_message`.** Library me-relay blob CDN asli,
-  jadi tidak ada download/re-upload (raman RAM & bandwidth). Kalau forward gagal,
-  bot mengirim pesan peringatan sebagai gantinya.
+  jadi tidak ada download/re-upload (hemat RAM & bandwidth). Kalau forward gagal,
+  bot mengirim pesan peringatan sebagai gantinya. Kalau Discord diset, media
+  diunduh dan diunggah ke Discord; file yang melebihi `DISCORD_MAX_FILE_MB`
+  atau gagal diunggah memakai fallback WhatsApp.
+- **Arsip Discord punya batas.** Ukuran file mengikuti limit Discord, antrean
+  ada di memori, dan file bisa hilang kalau channel/server Discord dihapus.
+  Ini bukan backup permanen tanpa batas.
 - **Edit hanya bisa dipulihkan kalau pesan aslinya masih di cache.** Kalau parent
   sudah terbuang/kedaluwarsa, edit dihitung sebagai `edits_missed`.
 - **Balasan command dihapus otomatis** setelah `COMMAND_REPLY_TTL_SECS`; ini
@@ -308,7 +338,15 @@ GET http://127.0.0.1:8787/health
   "edits_missed": 0,
   "backlog_forwarded": 0,
   "backlog_skipped": 0,
-  "send_failures": 0
+  "send_failures": 0,
+  "discord_enabled": true,
+  "discord_max_file_mb": 20,
+  "discord_queued": 0,
+  "discord_archived": 0,
+  "discord_failed": 0,
+  "discord_too_large": 0,
+  "discord_skipped": 0,
+  "discord_queue_full": 0
 }
 ```
 
@@ -331,6 +369,11 @@ GET http://127.0.0.1:8787/health
 | `edits_captured` / `edits_recovered` / `edits_missed` | Edit yang memperbarui cache / dinotifikasi / parent-nya sudah tidak ada |
 | `backlog_forwarded` / `backlog_skipped` | Notifikasi backlog yang diteruskan / dilewati |
 | `send_failures` | Kegagalan kirim notifikasi |
+| `discord_enabled` / `discord_max_file_mb` | Status arsip Discord dan batas ukuran file |
+| `discord_queued` | Job media yang diserahkan ke worker arsip |
+| `discord_archived` / `discord_failed` | Media yang berhasil / gagal diarsipkan |
+| `discord_too_large` / `discord_skipped` | Media yang dilewati karena ukuran / metadata tidak didukung |
+| `discord_queue_full` | Job yang memakai fallback WhatsApp karena antrean penuh |
 
 ---
 
@@ -344,6 +387,7 @@ GET http://127.0.0.1:8787/health
 | QR tidak terbaca | Perbesar font console (Properties → Font → Consolas 16) atau pakai pairing code |
 | Diminta pairing terus | `whatsapp.db` hilang/terhapus — pair ulang |
 | Media gagal tampil | Batasan yang sudah diketahui (lihat §4) |
+| Media tidak masuk Discord | Cek `DISCORD_WEBHOOK_URL`, ukuran file vs `DISCORD_MAX_FILE_MB`, dan log `Discord: gagal arsip` |
 
 Untuk melihat log koneksi:
 

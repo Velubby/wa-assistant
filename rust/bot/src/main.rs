@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use axum::{extract::State, response::Json, routing::get, serve, Router};
 use serde::Serialize;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{mpsc, Mutex, RwLock};
 use tracing::{debug, error, info, warn};
 use whatsapp_rust::download::{DownloadLimits, DownloadParams};
 use whatsapp_rust::pair_code::PairCodeOptions;
@@ -42,6 +42,66 @@ struct AppState {
     status_cache: Arc<Mutex<MessageCache>>,
     /// True when OWNER_JID is set, i.e. !antidelete and !rvo are restricted.
     commands_restricted: bool,
+    /// Discord webhook archive. None when DISCORD_WEBHOOK_URL is unset.
+    discord: Option<DiscordArchive>,
+}
+
+#[derive(Clone)]
+struct DiscordArchive {
+    config: DiscordConfig,
+    tx: mpsc::Sender<DiscordJob>,
+}
+
+#[derive(Clone)]
+struct DiscordConfig {
+    webhook_url: String,
+    max_file_bytes: u64,
+    include_status: bool,
+    fallback_forward: bool,
+    http: reqwest::Client,
+}
+
+/// One media message waiting to be downloaded and archived on Discord.
+struct DiscordJob {
+    client: Arc<Client>,
+    cached: CachedMessage,
+    destination: Jid,
+    location: String,
+    deleted_at: String,
+    is_status: bool,
+}
+
+/// Download metadata shared by every supported media type.
+struct MediaInfo {
+    kind: &'static str,
+    mime: String,
+    sha: Vec<u8>,
+    enc_sha: Vec<u8>,
+    length: u64,
+    key: Vec<u8>,
+    path: String,
+    file_name: Option<String>,
+    media_type: MediaType,
+}
+
+struct RawMedia<'a> {
+    kind: &'static str,
+    mime: Option<&'a str>,
+    sha: Option<&'a [u8]>,
+    enc_sha: Option<&'a [u8]>,
+    length: Option<u64>,
+    key: Option<&'a [u8]>,
+    direct_path: Option<&'a str>,
+    url: Option<&'a str>,
+    file_name: Option<&'a str>,
+    media_type: MediaType,
+    default_mime: &'static str,
+}
+
+enum ArchiveFailure {
+    TooLarge { size: u64, limit: u64 },
+    Unsupported,
+    Failed(anyhow::Error),
 }
 
 #[derive(Default)]
@@ -74,6 +134,18 @@ struct Stats {
     send_failures: u64,
     /// Whether the "backlog cap reached" notice was already sent.
     backlog_notice_sent: bool,
+    /// Media messages handed to the Discord archive worker.
+    discord_queued: u64,
+    /// Media files successfully uploaded to Discord.
+    discord_archived: u64,
+    /// Discord archive attempts that failed during download/upload.
+    discord_failed: u64,
+    /// Media files skipped because they exceed DISCORD_MAX_FILE_MB.
+    discord_too_large: u64,
+    /// Media types without usable download metadata.
+    discord_skipped: u64,
+    /// Jobs dropped because the local Discord queue was full or closed.
+    discord_queue_full: u64,
 }
 
 struct MessageCache {
@@ -129,6 +201,14 @@ struct HealthResponse {
     backlog_forwarded: u64,
     backlog_skipped: u64,
     send_failures: u64,
+    discord_enabled: bool,
+    discord_max_file_mb: u64,
+    discord_queued: u64,
+    discord_archived: u64,
+    discord_failed: u64,
+    discord_too_large: u64,
+    discord_skipped: u64,
+    discord_queue_full: u64,
 }
 
 /// Samples this process's resident memory without an external command.
@@ -441,14 +521,37 @@ async fn main() -> Result<()> {
         backlog_max_notifications, backlog_max_age_hours
     );
 
+    let stats = Arc::new(Mutex::new(Stats::default()));
+    let discord = match load_discord_config()? {
+        Some(config) => {
+            // Bounded queue: a dead webhook must not grow memory without limit.
+            let (tx, rx) = mpsc::channel::<DiscordJob>(64);
+            let worker_config = config.clone();
+            let worker_stats = stats.clone();
+            tokio::spawn(discord_worker(rx, worker_config, worker_stats));
+            info!(
+                "Discord archive aktif: media ke Discord, WhatsApp hanya teks; max {} MB, status {}, fallback forward {}",
+                config.max_file_bytes / (1024 * 1024),
+                if config.include_status { "ikut" } else { "tidak" },
+                if config.fallback_forward { "aktif" } else { "nonaktif" }
+            );
+            Some(DiscordArchive { config, tx })
+        }
+        None => {
+            info!("Discord archive nonaktif (DISCORD_WEBHOOK_URL belum diset)");
+            None
+        }
+    };
+
     let state = AppState {
         message_cache: Arc::new(Mutex::new(MessageCache::new(cache_max, cache_ttl))),
         anti_delete_enabled: Arc::new(RwLock::new(true)),
         target_jid: target_jid.clone(),
         started_at: Arc::new(Instant::now()),
-        stats: Arc::new(Mutex::new(Stats::default())),
+        stats: stats.clone(),
         status_cache: Arc::new(Mutex::new(MessageCache::new(500, None))),
         commands_restricted: !owner_jids.is_empty(),
+        discord,
     };
 
     // Health check server for Render
@@ -554,6 +657,7 @@ async fn main() -> Result<()> {
     let target_b = state.target_jid.clone();
     let stats_b = state.stats.clone();
     let status_b = state.status_cache.clone();
+    let discord_b = state.discord.clone();
     // 1000 recent revokes, 1 hour TTL: enough to swallow a redelivered drain.
     let dedup_b = Arc::new(Mutex::new(RecentSet::new(1000, Duration::from_secs(3600))));
     let backlog_age = backlog_max_age_hours;
@@ -568,6 +672,7 @@ async fn main() -> Result<()> {
             let stats = stats_b.clone();
             let status = status_b.clone();
             let dedup = dedup_b.clone();
+            let discord = discord_b.clone();
             let client = client.clone();
 
             async move {
@@ -729,7 +834,47 @@ async fn main() -> Result<()> {
                     );
 
                     let is_media = is_media_type(&cached.msg_type);
-                    match send_cached_message(&client, &destination, &cached, &header).await {
+                    let mut archive_queued = false;
+
+                    // With a Discord webhook configured, media is archived there
+                    // and WhatsApp only gets a text notification. Non-media keeps
+                    // the normal forwarding path. Status media is opt-in.
+                    if let Some(archive) = discord
+                        .as_ref()
+                        .filter(|a| !is_status_revoke || a.config.include_status)
+                    {
+                        if is_media && extract_media_info(&cached.message).is_some() {
+                            let job = DiscordJob {
+                                client: client.clone(),
+                                cached: cached.clone(),
+                                destination: destination.clone(),
+                                location: location.clone(),
+                                deleted_at: deleted_at.clone(),
+                                is_status: is_status_revoke,
+                            };
+                            match archive.tx.try_send(job) {
+                                Ok(()) => {
+                                    archive_queued = true;
+                                    stats.lock().await.discord_queued += 1;
+                                }
+                                Err(_) => {
+                                    stats.lock().await.discord_queue_full += 1;
+                                    warn!(
+                                        "Discord queue penuh/tertutup; {} memakai fallback WhatsApp",
+                                        revoked_id
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    let send_result = if archive_queued {
+                        send_archive_notification(&client, &destination, &cached, &header).await
+                    } else {
+                        send_cached_message(&client, &destination, &cached, &header).await
+                    };
+
+                    match send_result {
                         Ok(()) => {
                             let mut s = stats.lock().await;
                             s.recovered += 1;
@@ -757,6 +902,7 @@ async fn main() -> Result<()> {
     let stats_c = state.stats.clone();
     let cache_c = state.message_cache.clone();
     let status_c = state.status_cache.clone();
+    let discord_c = state.discord.clone();
     let command_max_age = command_max_age_secs;
     let cooldown = Arc::new(Mutex::new(RecentSet::new(
         2000,
@@ -771,6 +917,7 @@ async fn main() -> Result<()> {
         let status = status_c.clone();
         let cooldown = cooldown.clone();
         let owners = owner_jids.clone();
+        let discord = discord_c.clone();
 
         async move {
             // New-style edits are decrypted and rewrapped as
@@ -887,14 +1034,58 @@ async fn main() -> Result<()> {
                 let cached = cache.lock().await.len();
                 let statuses = status.lock().await.len();
                 let enabled = *anti_delete.read().await;
-                let (captured, recovered, edits, failures) = {
+                let (
+                    captured,
+                    recovered,
+                    edits,
+                    failures,
+                    discord_queued,
+                    discord_archived,
+                    discord_failed,
+                    discord_too_large,
+                    discord_skipped,
+                    discord_queue_full,
+                ) = {
                     let s = stats.lock().await;
-                    (s.captured, s.recovered, s.edits_captured, s.send_failures)
+                    (
+                        s.captured,
+                        s.recovered,
+                        s.edits_captured,
+                        s.send_failures,
+                        s.discord_queued,
+                        s.discord_archived,
+                        s.discord_failed,
+                        s.discord_too_large,
+                        s.discord_skipped,
+                        s.discord_queue_full,
+                    )
+                };
+                let discord_line = match discord.as_ref() {
+                    Some(a) => {
+                        let pending = discord_queued.saturating_sub(
+                            discord_archived
+                                + discord_failed
+                                + discord_too_large
+                                + discord_skipped,
+                        );
+                        let mut line = format!(
+                            "📦 Arsip Discord: ✅ *aktif* ({} MB · {} sukses · {} gagal · {} antre)",
+                            a.config.max_file_bytes / (1024 * 1024),
+                            discord_archived,
+                            discord_failed + discord_too_large + discord_skipped,
+                            pending
+                        );
+                        if discord_queue_full > 0 {
+                            line.push_str(&format!(" · {} queue penuh", discord_queue_full));
+                        }
+                        line
+                    }
+                    None => "📦 Arsip Discord: ⛔ *nonaktif*".to_string(),
                 };
                 reply_temporary(
                     &ctx,
                     format!(
-                        "🩺 *Health*\n━━━━━━━━━━━━━━━\n✅ Status: ok\n⏱️ Uptime: {}\n🛡️ Anti-delete: {} *{}*\n🗂️ Cache: {} pesan\n📸 Status: {} update\n📥 Tertangkap: {}\n♻️ Dipulihkan: {}\n✏️ Edit terdeteksi: {}\n⚠️ Gagal kirim: {}",
+                        "🩺 *Health*\n━━━━━━━━━━━━━━━\n✅ Status: ok\n⏱️ Uptime: {}\n🛡️ Anti-delete: {} *{}*\n🗂️ Cache: {} pesan\n📸 Status: {} update\n📥 Tertangkap: {}\n♻️ Dipulihkan: {}\n✏️ Edit terdeteksi: {}\n⚠️ Gagal kirim: {}\n{}",
                         format_uptime(started.elapsed().as_secs()),
                         anti_delete_label(enabled).0,
                         anti_delete_label(enabled).1,
@@ -903,7 +1094,8 @@ async fn main() -> Result<()> {
                         captured,
                         recovered,
                         edits,
-                        failures
+                        failures,
+                        discord_line
                     ),
                     command_reply_ttl_secs,
                 )
@@ -1006,6 +1198,10 @@ async fn health_check(State(state): State<AppState>) -> Json<HealthResponse> {
     };
     let status_cached = state.status_cache.lock().await.len();
     let enabled = *state.anti_delete_enabled.read().await;
+    let (discord_enabled, discord_max_file_mb) = match state.discord.as_ref() {
+        Some(archive) => (true, archive.config.max_file_bytes / (1024 * 1024)),
+        None => (false, 0),
+    };
     let s = state.stats.lock().await;
 
     Json(HealthResponse {
@@ -1036,6 +1232,14 @@ async fn health_check(State(state): State<AppState>) -> Json<HealthResponse> {
         backlog_forwarded: s.backlog_forwarded,
         backlog_skipped: s.backlog_skipped,
         send_failures: s.send_failures,
+        discord_enabled,
+        discord_max_file_mb,
+        discord_queued: s.discord_queued,
+        discord_archived: s.discord_archived,
+        discord_failed: s.discord_failed,
+        discord_too_large: s.discord_too_large,
+        discord_skipped: s.discord_skipped,
+        discord_queue_full: s.discord_queue_full,
     })
 }
 
@@ -1674,6 +1878,585 @@ fn is_forwardable_type(kind: &str) -> bool {
     )
 }
 
+// ---- Discord media archive ----
+
+fn load_discord_config() -> Result<Option<DiscordConfig>> {
+    let raw = match std::env::var("DISCORD_WEBHOOK_URL") {
+        Ok(value) => value,
+        Err(_) => return Ok(None),
+    };
+    let webhook_url = raw.trim();
+    if webhook_url.is_empty() {
+        return Ok(None);
+    }
+    validate_discord_webhook(webhook_url)?;
+
+    // Discord's free upload limit is 20 MB (August 2026). A boosted server can
+    // accept more, so the value stays configurable up to 100 MB.
+    let max_mb: u64 = std::env::var("DISCORD_MAX_FILE_MB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20)
+        .clamp(1, 100);
+
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(120))
+        .build()?;
+
+    Ok(Some(DiscordConfig {
+        webhook_url: webhook_url.to_string(),
+        max_file_bytes: max_mb * 1024 * 1024,
+        include_status: env_flag("DISCORD_INCLUDE_STATUS", false),
+        fallback_forward: env_flag("DISCORD_FALLBACK_FORWARD", true),
+        http,
+    }))
+}
+
+fn env_flag(name: &str, default: bool) -> bool {
+    match std::env::var(name) {
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => default,
+        },
+        Err(_) => default,
+    }
+}
+
+/// Accept only real Discord webhook URLs so a typo cannot send message
+/// content (and the token) to an unrelated host.
+fn validate_discord_webhook(raw: &str) -> Result<()> {
+    let url = reqwest::Url::parse(raw)
+        .map_err(|e| anyhow::anyhow!("DISCORD_WEBHOOK_URL tidak valid: {e}"))?;
+    if url.scheme() != "https" {
+        anyhow::bail!("DISCORD_WEBHOOK_URL harus memakai https");
+    }
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let is_discord = host == "discord.com"
+        || host.ends_with(".discord.com")
+        || host == "discordapp.com"
+        || host.ends_with(".discordapp.com");
+    if !is_discord {
+        anyhow::bail!("DISCORD_WEBHOOK_URL harus memakai domain Discord");
+    }
+    let segments: Vec<&str> = url
+        .path_segments()
+        .map(|segments| segments.collect())
+        .unwrap_or_default();
+    let Some(index) = segments.iter().position(|segment| *segment == "webhooks") else {
+        anyhow::bail!("DISCORD_WEBHOOK_URL bukan URL webhook Discord");
+    };
+    if segments.len() < index + 3
+        || segments[index + 1].is_empty()
+        || segments[index + 2].is_empty()
+    {
+        anyhow::bail!("DISCORD_WEBHOOK_URL tidak memuat id/token webhook");
+    }
+    Ok(())
+}
+
+/// Pulls the CDN metadata needed to download image, video, audio, document or
+/// sticker bytes. Returns None for media without complete encrypted metadata.
+fn extract_media_info(msg: &wa::Message) -> Option<MediaInfo> {
+    // get_base_message() unwraps deviceSent/ephemeral/viewOnce/documentWithCaption/
+    // edited envelopes, but not the FutureProof sticker wrappers.
+    let mut base = msg.get_base_message();
+    for _ in 0..3 {
+        let next = base
+            .lottie_sticker_message
+            .as_option()
+            .and_then(|wrapper| wrapper.message.as_option())
+            .or_else(|| {
+                base.audio_sticker_message
+                    .as_option()
+                    .and_then(|wrapper| wrapper.message.as_option())
+            });
+        match next {
+            Some(inner) => base = inner,
+            None => break,
+        }
+    }
+
+    if let Some(m) = base
+        .image_message
+        .as_option()
+        .or_else(|| base.instant_image_message.as_option())
+    {
+        return media_info(RawMedia {
+            kind: "image",
+            mime: m.mimetype.as_deref(),
+            sha: m.file_sha256.as_deref(),
+            enc_sha: m.file_enc_sha256.as_deref(),
+            length: m.file_length,
+            key: m.media_key.as_deref(),
+            direct_path: m.direct_path.as_deref(),
+            url: m.url.as_deref(),
+            file_name: None,
+            media_type: MediaType::Image,
+            default_mime: "image/jpeg",
+        });
+    }
+
+    if let Some(m) = base
+        .video_message
+        .as_option()
+        .or_else(|| base.ptv_message.as_option())
+    {
+        return media_info(RawMedia {
+            kind: "video",
+            mime: m.mimetype.as_deref(),
+            sha: m.file_sha256.as_deref(),
+            enc_sha: m.file_enc_sha256.as_deref(),
+            length: m.file_length,
+            key: m.media_key.as_deref(),
+            direct_path: m.direct_path.as_deref(),
+            url: m.url.as_deref(),
+            file_name: None,
+            media_type: MediaType::Video,
+            default_mime: "video/mp4",
+        });
+    }
+
+    if let Some(m) = base.audio_message.as_option() {
+        return media_info(RawMedia {
+            kind: "audio",
+            mime: m.mimetype.as_deref(),
+            sha: m.file_sha256.as_deref(),
+            enc_sha: m.file_enc_sha256.as_deref(),
+            length: m.file_length,
+            key: m.media_key.as_deref(),
+            direct_path: m.direct_path.as_deref(),
+            url: m.url.as_deref(),
+            file_name: None,
+            media_type: MediaType::Audio,
+            default_mime: if m.ptt == Some(true) {
+                "audio/ogg"
+            } else {
+                "audio/mpeg"
+            },
+        });
+    }
+
+    if let Some(m) = base.document_message.as_option() {
+        return media_info(RawMedia {
+            kind: "document",
+            mime: m.mimetype.as_deref(),
+            sha: m.file_sha256.as_deref(),
+            enc_sha: m.file_enc_sha256.as_deref(),
+            length: m.file_length,
+            key: m.media_key.as_deref(),
+            direct_path: m.direct_path.as_deref(),
+            url: m.url.as_deref(),
+            file_name: m.file_name.as_deref().or(m.title.as_deref()),
+            media_type: MediaType::Document,
+            default_mime: "application/octet-stream",
+        });
+    }
+
+    if let Some(m) = base.sticker_message.as_option() {
+        return media_info(RawMedia {
+            kind: "sticker",
+            mime: m.mimetype.as_deref(),
+            sha: m.file_sha256.as_deref(),
+            enc_sha: m.file_enc_sha256.as_deref(),
+            length: m.file_length,
+            key: m.media_key.as_deref(),
+            direct_path: m.direct_path.as_deref(),
+            url: m.url.as_deref(),
+            file_name: None,
+            media_type: MediaType::Sticker,
+            default_mime: "image/webp",
+        });
+    }
+
+    None
+}
+
+fn media_info(raw: RawMedia<'_>) -> Option<MediaInfo> {
+    let sha = raw.sha?;
+    let enc_sha = raw.enc_sha?;
+    let key = raw.key?;
+    let length = raw.length?;
+    if length == 0 || sha.len() != 32 || enc_sha.len() != 32 || key.len() != 32 {
+        return None;
+    }
+    let path = raw.direct_path.or(raw.url)?.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let mime = raw
+        .mime
+        .map(str::trim)
+        .filter(|mime| !mime.is_empty())
+        .unwrap_or(raw.default_mime);
+
+    Some(MediaInfo {
+        kind: raw.kind,
+        mime: mime.to_string(),
+        sha: sha.to_vec(),
+        enc_sha: enc_sha.to_vec(),
+        length,
+        key: key.to_vec(),
+        path: path.to_string(),
+        file_name: raw.file_name.map(str::to_string),
+        media_type: raw.media_type,
+    })
+}
+
+fn media_filename(media: &MediaInfo, id: &str) -> String {
+    let ext = extension_for_mime(&media.mime);
+    if let Some(raw) = media.file_name.as_deref() {
+        let name = sanitize_filename(raw);
+        if !name.is_empty() {
+            let with_ext = if name.contains('.') {
+                name
+            } else {
+                format!("{name}.{ext}")
+            };
+            return truncate_filename(&with_ext, 180);
+        }
+    }
+
+    let id = sanitize_filename(id);
+    let stem = if id.is_empty() {
+        media.kind.to_string()
+    } else {
+        format!("{}-{}", media.kind, id)
+    };
+    truncate_filename(&format!("{stem}.{ext}"), 180)
+}
+
+fn sanitize_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let mut out = String::new();
+    for ch in base.chars() {
+        if out.chars().count() >= 180 {
+            break;
+        }
+        if ch.is_control() || matches!(ch, '"' | '\\' | '/' | ':' | '*' | '?' | '<' | '>' | '|') {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    out.trim().trim_matches('.').to_string()
+}
+
+fn truncate_filename(name: &str, max_chars: usize) -> String {
+    if name.chars().count() <= max_chars {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ext.chars().count() <= 10 => (stem, Some(ext)),
+        _ => (name, None),
+    };
+    let ext_len = ext.map(|ext| ext.chars().count() + 1).unwrap_or(0);
+    let keep = max_chars.saturating_sub(ext_len + 1);
+    let mut out: String = stem.chars().take(keep).collect();
+    out.push('~');
+    if let Some(ext) = ext {
+        out.push('.');
+        out.push_str(ext);
+    }
+    out
+}
+
+fn extension_for_mime(mime: &str) -> &'static str {
+    match mime
+        .split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "video/mp4" => "mp4",
+        "video/3gpp" => "3gp",
+        "video/quicktime" => "mov",
+        "video/webm" => "webm",
+        "audio/ogg" => "ogg",
+        "audio/mpeg" => "mp3",
+        "audio/mp4" => "m4a",
+        "audio/aac" => "aac",
+        "audio/amr" => "amr",
+        "application/pdf" => "pdf",
+        "application/zip" => "zip",
+        _ => "bin",
+    }
+}
+
+async fn discord_worker(
+    mut rx: mpsc::Receiver<DiscordJob>,
+    config: DiscordConfig,
+    stats: Arc<Mutex<Stats>>,
+) {
+    while let Some(job) = rx.recv().await {
+        match archive_to_discord(&job, &config).await {
+            Ok(()) => {
+                stats.lock().await.discord_archived += 1;
+                info!(
+                    "Discord: media {} dari {} terarsip",
+                    job.cached.id, job.cached.sender_name
+                );
+            }
+            Err(failure) => {
+                let reason = match failure {
+                    ArchiveFailure::TooLarge { size, limit } => {
+                        stats.lock().await.discord_too_large += 1;
+                        format!(
+                            "media {:.1} MB melebihi batas {} MB",
+                            size as f64 / 1024.0 / 1024.0,
+                            limit / (1024 * 1024)
+                        )
+                    }
+                    ArchiveFailure::Unsupported => {
+                        stats.lock().await.discord_skipped += 1;
+                        "media tidak didukung untuk arsip".to_string()
+                    }
+                    ArchiveFailure::Failed(e) => {
+                        stats.lock().await.discord_failed += 1;
+                        e.to_string()
+                    }
+                };
+                warn!("Discord: gagal arsip {}: {reason}", job.cached.id);
+                fallback_after_failure(&job, &config, &stats, &reason).await;
+            }
+        }
+    }
+}
+
+async fn archive_to_discord(
+    job: &DiscordJob,
+    config: &DiscordConfig,
+) -> std::result::Result<(), ArchiveFailure> {
+    let media = extract_media_info(&job.cached.message).ok_or(ArchiveFailure::Unsupported)?;
+    if media.length > config.max_file_bytes {
+        return Err(ArchiveFailure::TooLarge {
+            size: media.length,
+            limit: config.max_file_bytes,
+        });
+    }
+
+    let params = DownloadParams::encrypted(
+        media.path.as_str(),
+        &media.key,
+        &media.sha,
+        &media.enc_sha,
+        media.length,
+        media.media_type,
+    )
+    .map_err(|e| ArchiveFailure::Failed(anyhow::anyhow!("metadata media tidak valid: {e}")))?;
+
+    // Bound both wire and plaintext bytes; ureq supports streaming downloads.
+    let limits = DownloadLimits::new(
+        config.max_file_bytes.saturating_add(64 * 1024),
+        config.max_file_bytes,
+    );
+    let bytes = job
+        .client
+        .download(&params, limits)
+        .await
+        .map_err(|e| ArchiveFailure::Failed(anyhow::anyhow!("download media gagal: {e}")))?;
+
+    if bytes.len() as u64 > config.max_file_bytes {
+        return Err(ArchiveFailure::TooLarge {
+            size: bytes.len() as u64,
+            limit: config.max_file_bytes,
+        });
+    }
+
+    let filename = media_filename(&media, &job.cached.id);
+    let payload = discord_payload(job, &media, &filename);
+    post_discord(config, payload, bytes, filename, media.mime.clone())
+        .await
+        .map_err(ArchiveFailure::Failed)
+}
+
+async fn fallback_after_failure(
+    job: &DiscordJob,
+    config: &DiscordConfig,
+    stats: &Arc<Mutex<Stats>>,
+    reason: &str,
+) {
+    let action = if config.fallback_forward {
+        "Media diteruskan ke chat ini."
+    } else {
+        "Media tidak diteruskan (DISCORD_FALLBACK_FORWARD=false)."
+    };
+    let mut warning = wa::Message::default();
+    warning.conversation = Some(truncate_text(
+        &format!("⚠️ *Arsip Discord gagal*\n{reason}\n{action}"),
+        700,
+    ));
+    if let Err(e) = job
+        .client
+        .send_message(job.destination.clone(), warning)
+        .await
+    {
+        warn!(
+            "Discord: gagal kirim peringatan fallback {}: {e}",
+            job.cached.id
+        );
+        stats.lock().await.send_failures += 1;
+    }
+    if config.fallback_forward {
+        if let Err(e) = job
+            .client
+            .forward_message(job.destination.clone(), job.cached.message.as_ref())
+            .await
+        {
+            warn!("Discord: fallback forward {} gagal: {e}", job.cached.id);
+            stats.lock().await.send_failures += 1;
+        }
+    }
+}
+
+fn discord_payload(job: &DiscordJob, media: &MediaInfo, filename: &str) -> serde_json::Value {
+    let type_label = message_type_label(media.kind);
+    let title = if job.is_status {
+        "Status Dihapus"
+    } else {
+        "Pesan Dihapus"
+    };
+    let caption = job.cached.body.trim();
+
+    let mut embed = serde_json::json!({
+        "title": truncate_text(&format!("🗑️ {} — {}", title, type_label), 250),
+        "color": 0xED4245,
+        "fields": [
+            {"name": "👤 Dari", "value": truncate_text(&job.cached.sender_name, 512), "inline": true},
+            {"name": "📍 Di", "value": truncate_text(&job.location, 512), "inline": true},
+            {"name": "📤 Dikirim", "value": format_time(job.cached.timestamp), "inline": true},
+            {"name": "🗑️ Dihapus", "value": truncate_text(&job.deleted_at, 512), "inline": true},
+            {"name": "📎 Tipe", "value": type_label, "inline": true},
+        ],
+        "footer": {"text": "wa-assistant"},
+        "timestamp": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    });
+    if !caption.is_empty() {
+        embed["description"] = serde_json::Value::String(truncate_text(caption, 3500));
+    }
+
+    let mut payload = serde_json::json!({
+        "username": "wa-assistant",
+        "embeds": [embed],
+        "attachments": [{"id": 0, "filename": filename}],
+        "allowed_mentions": {"parse": []},
+    });
+    if !caption.is_empty() {
+        payload["attachments"][0]["description"] =
+            serde_json::Value::String(truncate_text(caption, 1024));
+    }
+    payload
+}
+
+async fn post_discord(
+    config: &DiscordConfig,
+    payload: serde_json::Value,
+    bytes: Vec<u8>,
+    filename: String,
+    mime: String,
+) -> Result<()> {
+    let payload_json = payload.to_string();
+    let mut last_error = None;
+
+    for attempt in 1..=3u32 {
+        let part = reqwest::multipart::Part::bytes(bytes.clone()).file_name(filename.clone());
+        let part = match part.mime_str(&mime) {
+            Ok(part) => part,
+            Err(_) => reqwest::multipart::Part::bytes(bytes.clone()).file_name(filename.clone()),
+        };
+        let form = reqwest::multipart::Form::new()
+            .text("payload_json", payload_json.clone())
+            .part("files[0]", part);
+
+        match config
+            .http
+            .post(&config.webhook_url)
+            .multipart(form)
+            .send()
+            .await
+        {
+            Ok(response) if response.status().is_success() => return Ok(()),
+            Ok(response) => {
+                let status = response.status();
+                let header_retry = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<f64>().ok());
+                let body = response.text().await.unwrap_or_default();
+                let retry_after = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|value| value.get("retry_after").and_then(|v| v.as_f64()))
+                    .or(header_retry);
+
+                if attempt < 3 && (status.as_u16() == 429 || status.is_server_error()) {
+                    let wait = retry_after
+                        .unwrap_or(f64::from(attempt) * 2.0)
+                        .clamp(0.5, 30.0);
+                    warn!(
+                        "Discord webhook {} (percobaan {attempt}/3), ulangi dalam {wait:.1}s",
+                        status
+                    );
+                    tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+                    continue;
+                }
+                anyhow::bail!(
+                    "Discord webhook {}: {}",
+                    status,
+                    truncate_text(body.trim(), 300)
+                );
+            }
+            Err(error) => {
+                // reqwest errors normally include the URL; strip it so the
+                // webhook token never reaches the logs.
+                let message = error.without_url().to_string();
+                if attempt < 3 {
+                    warn!("Discord webhook error (percobaan {attempt}/3): {message}");
+                    tokio::time::sleep(Duration::from_secs(u64::from(attempt) * 2)).await;
+                    continue;
+                }
+                last_error = Some(message);
+            }
+        }
+    }
+
+    Err(anyhow::anyhow!(
+        "Discord webhook gagal: {}",
+        last_error.unwrap_or_else(|| "unknown".to_string())
+    ))
+}
+
+/// WhatsApp sees only this compact text bubble for archived media; the file
+/// itself goes to Discord.
+async fn send_archive_notification(
+    client: &Arc<Client>,
+    target: &Jid,
+    cached: &CachedMessage,
+    header: &str,
+) -> Result<()> {
+    let caption = cached.body.trim();
+    let mut text = header.trim_end().to_string();
+    text.push('\n');
+    if !caption.is_empty() {
+        text.push_str("📝 ");
+        text.push_str(&truncate_text(caption, 1500));
+        text.push('\n');
+    }
+    text.push_str("📦 Arsip: Discord");
+
+    let mut out = wa::Message::default();
+    out.conversation = Some(text);
+    client.send_message(target.clone(), out).await?;
+    Ok(())
+}
+
 /// !rvo — reveal a quoted view-once media by downloading it with its original
 /// CDN metadata and re-uploading it under a fresh key we own.
 ///
@@ -2082,5 +2865,64 @@ mod tests {
 
         let msg = wa::Message::default();
         assert_eq!(classify_message_type(&msg), "other");
+    }
+
+    fn image_message() -> wa::Message {
+        let mut image = wa::message::ImageMessage::default();
+        image.mimetype = Some("image/jpeg".to_string());
+        image.file_sha256 = Some(vec![1; 32]);
+        image.file_enc_sha256 = Some(vec![2; 32]);
+        image.media_key = Some(vec![3; 32]);
+        image.file_length = Some(4096);
+        image.direct_path = Some("/v/t62.7118-24/abc".to_string());
+        let mut msg = wa::Message::default();
+        msg.image_message = MessageField::some(image);
+        msg
+    }
+
+    #[test]
+    fn media_info_extracts_encrypted_download_metadata() {
+        let info = extract_media_info(&image_message()).expect("image metadata");
+        assert_eq!(info.kind, "image");
+        assert_eq!(info.mime, "image/jpeg");
+        assert_eq!(info.length, 4096);
+        assert_eq!(info.path, "/v/t62.7118-24/abc");
+        assert_eq!(info.sha.len(), 32);
+        assert_eq!(info.key.len(), 32);
+    }
+
+    #[test]
+    fn media_info_rejects_incomplete_metadata() {
+        let mut image = wa::message::ImageMessage::default();
+        image.file_length = Some(10);
+        let mut msg = wa::Message::default();
+        msg.image_message = MessageField::some(image);
+        assert!(extract_media_info(&msg).is_none());
+    }
+
+    #[test]
+    fn media_filename_sanitizes_paths_and_keeps_extensions() {
+        let info = MediaInfo {
+            kind: "document",
+            mime: "application/pdf".to_string(),
+            sha: vec![0; 32],
+            enc_sha: vec![0; 32],
+            length: 10,
+            key: vec![0; 32],
+            path: "/x".to_string(),
+            file_name: Some("../../etc/passwd".to_string()),
+            media_type: MediaType::Document,
+        };
+        assert_eq!(media_filename(&info, "ABC/123"), "passwd.pdf");
+        assert_eq!(extension_for_mime("audio/ogg; codecs=opus"), "ogg");
+    }
+
+    #[test]
+    fn discord_webhook_validation_accepts_only_discord_https() {
+        assert!(validate_discord_webhook("https://discord.com/api/webhooks/123/token").is_ok());
+        assert!(validate_discord_webhook("https://ptb.discord.com/api/webhooks/123/token").is_ok());
+        assert!(validate_discord_webhook("http://discord.com/api/webhooks/123/token").is_err());
+        assert!(validate_discord_webhook("https://example.com/api/webhooks/123/token").is_err());
+        assert!(validate_discord_webhook("https://discord.com/api/webhooks/123").is_err());
     }
 }

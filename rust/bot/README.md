@@ -16,6 +16,11 @@ Bot anti-delete WhatsApp yang berjalan sebagai binary mandiri.
 - Intercepts `ProtocolMessage` `REVOKE` events, ignores revokes by the bot
   itself, looks the original up in the cache, and forwards a copy with a
   "message deleted" header to `TARGET_JID`.
+- Optionally archives deleted media to Discord when `DISCORD_WEBHOOK_URL` is
+  set: the bot downloads image/video/audio/document/sticker bytes, uploads them
+  to the webhook, and sends only a text notification to WhatsApp. A background
+  worker with a bounded queue and retry handles the upload; failures fall back
+  to the normal WhatsApp forward when `DISCORD_FALLBACK_FORWARD=true`.
 - Intercepts `MESSAGE_EDIT` events (legacy and secret-encrypted), refreshes the
   cached parent, and sends a before/after notification when anti-delete is on.
 - Serves `GET /health` on `0.0.0.0:$PORT` for Render Web Services.
@@ -72,6 +77,10 @@ RUST_LOG=info \
 | `PORT` | HTTP health-check port (default `8080`). |
 | `DB_PATH` | SQLite file holding the WhatsApp session (default `whatsapp.db`). |
 | `OWNER_JID` | Comma-separated JIDs allowed to run `!antidelete`, `!cache`, and `!rvo`. Empty = anyone (legacy). `!ping`/`!stats`/`!help`/`!health`/`!version` are always public. |
+| `DISCORD_WEBHOOK_URL` | Optional Discord webhook. When set, deleted media is uploaded there and WhatsApp receives only a text notification. Keep it secret. |
+| `DISCORD_MAX_FILE_MB` | Max archived file size in MB (default `20`; Discord free tier is 20 MB as of August 2026). |
+| `DISCORD_INCLUDE_STATUS` | Also archive deleted status media (default `false`). |
+| `DISCORD_FALLBACK_FORWARD` | Forward media to WhatsApp when the Discord archive fails (default `true`). |
 | `COMMAND_MAX_AGE_SECS` | Commands older than this are ignored (default `300`). |
 | `COMMAND_COOLDOWN_SECS` | Per-sender+chat cooldown for `!ping`/`!stats` (default `5`, `0` = off). |
 | `COMMAND_REPLY_TTL_SECS` | Command replies are revoked after this many seconds (default `30`, `0` = keep). |
@@ -83,16 +92,20 @@ RUST_LOG=info \
 
 `render.yaml` in the repository root defines a Docker Web Service built from
 `Dockerfile.rust`, with a 1 GB disk mounted at `/data` so the WhatsApp session
-persists. Set `PAIR_PHONE` and `TARGET_JID` as secret/synced env vars.
+persists. Set `PAIR_PHONE` and `TARGET_JID` as secret/synced env vars. The
+Discord archive is optional: set `DISCORD_WEBHOOK_URL` to enable it, and adjust
+`DISCORD_MAX_FILE_MB`, `DISCORD_INCLUDE_STATUS`, and
+`DISCORD_FALLBACK_FORWARD` as needed.
 
 ## Scope
 
 This binary implements the anti-delete core plus `!antidelete`, `!ping`,
 `!stats`, `!help`, `!health`, `!version`, `!cache`, and `!rvo`, plus
-edited-message detection. The old Node.js bot has been removed from this
-repository — the former JavaScript commands (downloaders, stickers, OCR,
-Jarvis AI) are **not** ported yet. See [USAGE.md](USAGE.md) for the full
-feature list, configuration, and known limitations.
+edited-message detection and optional Discord media archiving. The old Node.js
+bot has been removed from this repository — the former JavaScript commands
+(downloaders, stickers, OCR, Jarvis AI) are **not** ported yet. See
+[USAGE.md](USAGE.md) for the full feature list, configuration, and known
+limitations.
 
 ## License
 

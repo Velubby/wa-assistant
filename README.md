@@ -31,10 +31,11 @@ dibatasi jumlah dan umurnya, lalu memantau event revoke dan edit. Saat pesan
 dihapus, bot mencari salinan aslinya di cache dan mengirimkannya ke
 `TARGET_JID` beserta metadata pengirim, chat, dan waktu.
 
-Pada anti-delete, media diteruskan melalui `forward_message`, sehingga tidak
-perlu diunduh dan diunggah ulang. Cache pesan bersifat sementara, sedangkan
-sesi WhatsApp tetap tersimpan di SQLite (`DB_PATH`) dan bertahan setelah
-restart.
+Pada anti-delete, media dapat diarsipkan ke Discord melalui webhook: bot
+mengunduh file asli lalu mengunggahnya ke Discord, sehingga WhatsApp hanya
+menerima notifikasi teks. Tanpa `DISCORD_WEBHOOK_URL`, media diteruskan melalui
+`forward_message` seperti biasa. Cache pesan bersifat sementara, sedangkan sesi
+WhatsApp tetap tersimpan di SQLite (`DB_PATH`) dan bertahan setelah restart.
 
 ## Fitur
 
@@ -46,6 +47,12 @@ restart.
   diteruskan dengan judul khusus.
 - **Deteksi edit** — mendukung format lama dan format terenkripsi; cache
   diperbarui dan notifikasi sebelum/sesudah dikirim.
+- **Arsip media Discord (opsional)** — jika `DISCORD_WEBHOOK_URL` diset,
+  gambar/video/audio/dokumen/stiker yang dihapus diunduh lalu diunggah ke
+  Discord; WhatsApp hanya menerima satu notifikasi teks. Status bisa ikut
+  diarsipkan lewat `DISCORD_INCLUDE_STATUS`.
+- **Fallback media** — jika arsip Discord gagal atau file melebihi batas,
+  media diteruskan ke WhatsApp agar tidak hilang (`DISCORD_FALLBACK_FORWARD`).
 - **Notifikasi terstruktur** — menampilkan nama pengirim, nama grup atau chat
   pribadi, waktu kirim, dan waktu hapus.
 - **Fallback teks** — tipe pesan yang tidak bisa di-forward dikirim sebagai
@@ -96,9 +103,13 @@ diabaikan.
    header "Pesan Dihapus".
 3. **Edit** — saat event edit diterima, entri cache diperbarui dan notifikasi
    sebelum/sesudah dikirim. Edit dari akun bot sendiri diabaikan.
-4. **Media** — media diteruskan melalui `forward_message`; tipe yang tidak bisa
-   di-forward dikirim sebagai ringkasan teks.
-5. **Backlog** — pesan offline tetap diproses untuk anti-delete, tetapi command
+4. **Media** — jika `DISCORD_WEBHOOK_URL` diset, media diunduh lalu diunggah
+   ke Discord; WhatsApp hanya menerima notifikasi teks. Tanpa webhook, media
+   diteruskan melalui `forward_message`, dan tipe yang tidak bisa di-forward
+   dikirim sebagai ringkasan teks.
+5. **Arsip Discord** — unggahan berjalan di background worker dengan antrean
+   terbatas, retry untuk `429`/`5xx`, dan fallback ke WhatsApp jika gagal.
+6. **Backlog** — pesan offline tetap diproses untuk anti-delete, tetapi command
    lama dan notifikasi backlog dibatasi agar tidak membanjiri chat.
 
 ## Struktur repositori
@@ -145,6 +156,9 @@ dengan disk persisten 1 GB di `/data`.
      deployment headless).
    - `TARGET_JID` — chat tujuan notifikasi.
    - `OWNER_JID` — opsional; batasi command sensitif ke nomor owner.
+   - `DISCORD_WEBHOOK_URL` — opsional; arsipkan media ke Discord.
+   - `DISCORD_MAX_FILE_MB`, `DISCORD_INCLUDE_STATUS`,
+     `DISCORD_FALLBACK_FORWARD` — opsional; sesuaikan perilaku arsip.
 4. Deploy, lalu pastikan `https://<service>.onrender.com/health` mengembalikan
    status `ok`.
 
@@ -221,6 +235,10 @@ Di Windows, set variabel lingkungan lewat PowerShell lalu jalankan
 | `PORT` | `8080` | Port HTTP health check. |
 | `DB_PATH` | `whatsapp.db` | Lokasi file sesi SQLite. |
 | `OWNER_JID` | kosong = semua orang | JID yang boleh menjalankan `!antidelete`, `!cache`, dan `!rvo`; pisahkan dengan koma. |
+| `DISCORD_WEBHOOK_URL` | kosong = nonaktif | URL webhook Discord. Jika diset, media yang dihapus diarsipkan ke Discord dan WhatsApp hanya menerima teks. Simpan sebagai secret. |
+| `DISCORD_MAX_FILE_MB` | `20` | Batas ukuran file arsip. Discord free tier 20 MB (Agustus 2026); server boost/Nitro bisa lebih besar. |
+| `DISCORD_INCLUDE_STATUS` | `false` | Ikut mengarsipkan media status yang dihapus. |
+| `DISCORD_FALLBACK_FORWARD` | `true` | Jika arsip Discord gagal, teruskan media ke WhatsApp. |
 | `CACHE_MAX` | `500` | Jumlah maksimum pesan di cache; `0` = tanpa batas. |
 | `CACHE_TTL_DAYS` | `7` | Umur maksimum entri cache dalam hari; `0` = tanpa kedaluwarsa. |
 | `COMMAND_MAX_AGE_SECS` | `300` | Command lebih tua dari ini diabaikan. |
@@ -232,6 +250,11 @@ Di Windows, set variabel lingkungan lewat PowerShell lalu jalankan
 
 Jika `TARGET_JID` tidak diset, notifikasi dikirim ke "pesan ke diri sendiri"
 akun yang dipairing. Tidak ada nomor tujuan yang di-hardcode di kode.
+
+Untuk arsip media, buat webhook di **Discord → Server Settings → Integrations →
+Webhooks**, lalu isi `DISCORD_WEBHOOK_URL`. Gunakan channel privat karena isi
+media dan metadata chat akan tersimpan di sana. Webhook ini adalah secret;
+jangan commit ke repositori.
 
 `run.bat` menggunakan `PORT=8787`, `CACHE_MAX=0`, `CACHE_TTL_DAYS=0`, dan
 `RUST_LOG=warn` secara default. Nilai tersebut dapat di-override lewat
@@ -273,7 +296,15 @@ Contoh respons:
   "edits_missed": 0,
   "backlog_forwarded": 0,
   "backlog_skipped": 0,
-  "send_failures": 0
+  "send_failures": 0,
+  "discord_enabled": true,
+  "discord_max_file_mb": 20,
+  "discord_queued": 0,
+  "discord_archived": 0,
+  "discord_failed": 0,
+  "discord_too_large": 0,
+  "discord_skipped": 0,
+  "discord_queue_full": 0
 }
 ```
 
@@ -295,6 +326,12 @@ mendeteksi masalah pengiriman.
 | `duplicates_ignored` | Revoke duplikat yang dilewati (mencegah notifikasi ganda). |
 | `backlog_forwarded` / `backlog_skipped` | Notifikasi backlog yang diteruskan atau dilewati. |
 | `send_failures` | Pengiriman notifikasi yang gagal. |
+| `discord_enabled` | `true` jika `DISCORD_WEBHOOK_URL` diset. |
+| `discord_max_file_mb` | Batas ukuran file arsip Discord saat ini. |
+| `discord_queued` | Job media yang diserahkan ke worker arsip. |
+| `discord_archived` / `discord_failed` | Media yang berhasil diarsipkan / gagal diarsipkan. |
+| `discord_too_large` / `discord_skipped` | Media yang dilewati karena ukuran atau metadata tidak didukung. |
+| `discord_queue_full` | Job yang jatuh ke fallback WhatsApp karena antrean penuh. |
 
 Counter kumulatif bersifat monotonik sejak proses dimulai. Field cache,
 `uptime_secs`, dan `rss_mb` menunjukkan nilai saat ini.
@@ -306,8 +343,13 @@ Counter kumulatif bersifat monotonik sejak proses dimulai. Field cache,
 - **Kapasitas cache** — pada grup ramai, pesan lama dapat terbuang sebelum
   sempat dihapus. Naikkan `CACHE_MAX` bila diperlukan. Eviction bersifat FIFO.
 - **Edit** — hanya dapat dipulihkan jika pesan aslinya masih ada di cache.
-- **Media** — diteruskan melalui `forward_message`. Jika gagal, bot mengirim
-  pesan peringatan alih-alih media.
+- **Media** — tanpa Discord, media diteruskan melalui `forward_message`. Jika
+  gagal, bot mengirim pesan peringatan alih-alih media. Dengan Discord, media
+  diunduh dan diunggah ke Discord; file yang lebih besar dari
+  `DISCORD_MAX_FILE_MB` atau gagal diunggah akan memakai fallback WhatsApp.
+- **Arsip Discord** — antrean arsip berada di memori, jadi job yang belum
+  selesai hilang jika bot restart. Discord juga punya batas ukuran file dan
+  retensi; ini bukan backup permanen tanpa batas.
 - **Nama pengirim** — menggunakan push name WhatsApp. Nama kontak yang tersimpan
   di buku telepon tidak tersedia melalui library.
 - **Newsletter/channel** — diabaikan karena tidak memiliki nilai anti-delete.
@@ -320,6 +362,8 @@ Counter kumulatif bersifat monotonik sejak proses dimulai. Field cache,
   milik library WhatsApp, bukan cache pesan anti-delete.
 - Notifikasi berisi konten pesan yang dihapus dan dikirim ke `TARGET_JID`.
   Pastikan tujuan tersebut tepercaya.
+- Jika `DISCORD_WEBHOOK_URL` diset, media dan metadata chat ikut dikirim ke
+  Discord. Gunakan channel privat dan perlakukan URL webhook sebagai secret.
 - Gunakan `OWNER_JID` untuk membatasi `!antidelete`, `!cache`, dan `!rvo`.
   Non-owner diabaikan tanpa balasan.
 - Tidak ada nomor tujuan yang di-hardcode. Jika `TARGET_JID` kosong, notifikasi

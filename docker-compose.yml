@@ -23,6 +23,12 @@ services:
       # Cooldown !ping/!stats dan umur balasan command.
       - COMMAND_COOLDOWN_SECS=5
       - COMMAND_REPLY_TTL_SECS=30
+      # Webhook Discord opsional. Kalau diset, media yang dihapus diarsipkan
+      # ke Discord dan WhatsApp hanya menerima notifikasi teks.
+      - DISCORD_WEBHOOK_URL
+      - DISCORD_MAX_FILE_MB=20
+      - DISCORD_INCLUDE_STATUS=false
+      - DISCORD_FALLBACK_FORWARD=true
     volumes:
       - wa-data:/data
 
