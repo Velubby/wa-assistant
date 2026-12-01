@@ -13,7 +13,6 @@ Dibangun dengan Rust dan berjalan sebagai satu binary tanpa runtime tambahan.
 - [Struktur repositori](#struktur-repositori)
 - [Prasyarat](#prasyarat)
 - [Menjalankan](#menjalankan)
-  - [Render](#render)
   - [Docker](#docker)
   - [Lokal (Windows)](#lokal-windows)
   - [Build dari source](#build-dari-source)
@@ -63,7 +62,7 @@ WhatsApp tetap tersimpan di SQLite (`DB_PATH`) dan bertahan setelah restart.
   non-owner diabaikan tanpa balasan.
 - **Perlindungan backlog** — command lama dari antrean offline diabaikan;
   notifikasi backlog dibatasi dan dideduplikasi.
-- **Health check** — endpoint `GET /health` untuk monitoring dan Render.
+- **Health check** — endpoint `GET /health` untuk monitoring.
 - **Sesi persisten** — login pairing code atau QR; sesi disimpan di SQLite.
 
 Panduan penggunaan lengkap tersedia di [`rust/bot/USAGE.md`](rust/bot/USAGE.md).
@@ -121,7 +120,6 @@ diabaikan.
 ├── NOTICE
 ├── Dockerfile.rust          # image Docker multi-stage
 ├── docker-compose.yml       # deployment Docker dengan volume /data
-├── render.yaml              # blueprint Render Web Service
 ├── update.sh / update.bat   # helper update untuk deployment Docker
 └── rust/bot/
     ├── Cargo.toml
@@ -136,34 +134,12 @@ diabaikan.
 
 - Akun WhatsApp yang akan dipakai bot. Nomor terpisah lebih aman agar sesi bot
   tidak bercampur dengan akun pribadi.
-- Untuk deployment: Docker, atau akun Render.
+- Untuk deployment: Docker di VPS atau mesin sendiri.
 - Untuk build lokal: Rust stable. Di Windows, gunakan toolchain MSVC dan
   Visual Studio Build Tools dengan workload C++.
 - Port HTTP yang dapat diakses untuk health check.
 
 ## Menjalankan
-
-### Render
-
-Repositori menyertakan `render.yaml` yang mendefinisikan Web Service Docker
-dengan disk persisten 1 GB di `/data`.
-
-1. Push repositori ke GitHub.
-2. Di Render, buat **Blueprint** dan pilih repositori ini. Render akan membaca
-   `render.yaml`.
-3. Set variabel berikut di dashboard Render:
-   - `PAIR_PHONE` — nomor untuk login pairing code (disarankan untuk
-     deployment headless).
-   - `TARGET_JID` — chat tujuan notifikasi.
-   - `OWNER_JID` — opsional; batasi command sensitif ke nomor owner.
-   - `DISCORD_WEBHOOK_URL` — opsional; arsipkan media ke Discord.
-   - `DISCORD_MAX_FILE_MB`, `DISCORD_INCLUDE_STATUS`,
-     `DISCORD_FALLBACK_FORWARD` — opsional; sesuaikan perilaku arsip.
-4. Deploy, lalu pastikan `https://<service>.onrender.com/health` mengembalikan
-   status `ok`.
-
-Sesi WhatsApp disimpan di `/data/whatsapp.db`, sehingga tetap ada saat service
-di-restart atau di-deploy ulang.
 
 ### Docker
 

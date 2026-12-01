@@ -23,7 +23,7 @@ Bot anti-delete WhatsApp yang berjalan sebagai binary mandiri.
   to the normal WhatsApp forward when `DISCORD_FALLBACK_FORWARD=true`.
 - Intercepts `MESSAGE_EDIT` events (legacy and secret-encrypted), refreshes the
   cached parent, and sends a before/after notification when anti-delete is on.
-- Serves `GET /health` on `0.0.0.0:$PORT` for Render Web Services.
+- Serves `GET /health` on `0.0.0.0:$PORT` for monitoring.
 - `!antidelete on|off` toggles the feature at runtime (default: on).
 - `!ping` replies with latency; `!stats` shows uptime, RAM, and ping.
   `!help`, `!health`, and `!version` are also public. All five are open to
@@ -87,15 +87,6 @@ RUST_LOG=info \
 | `BACKLOG_MAX_AGE_HOURS` | Backlog revokes older than this are dropped (default `24`, `0` = no limit). |
 | `BACKLOG_MAX_NOTIFICATIONS` | Max backlog notifications per startup (default `30`, `0` = no limit). |
 | `RUST_LOG` | `tracing` filter, e.g. `info` or `debug`. |
-
-## Deploy on Render
-
-`render.yaml` in the repository root defines a Docker Web Service built from
-`Dockerfile.rust`, with a 1 GB disk mounted at `/data` so the WhatsApp session
-persists. Set `PAIR_PHONE` and `TARGET_JID` as secret/synced env vars. The
-Discord archive is optional: set `DISCORD_WEBHOOK_URL` to enable it, and adjust
-`DISCORD_MAX_FILE_MB`, `DISCORD_INCLUDE_STATUS`, and
-`DISCORD_FALLBACK_FORWARD` as needed.
 
 ## Scope
 

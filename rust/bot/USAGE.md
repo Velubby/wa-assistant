@@ -400,7 +400,7 @@ set RUST_LOG=info
 
 ## 7. Menyetel ukuran cache
 
-Default `CACHE_MAX=500` dipilih supaya RAM tetap kecil di Render 512 MB.
+Default `CACHE_MAX=500` dipilih supaya RAM tetap kecil di instance 512 MB.
 Satu entri hanya menyimpan **protobuf pesan** (teks, caption, id media) — bukan
 berkas medianya — jadi kira-kira **1–3 KB per entri**:
 
