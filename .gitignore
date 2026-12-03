@@ -1,4 +1,5 @@
 # Sesi & kredensial WhatsApp — jangan pernah di-commit
+**/whatsapp.db*
 whatsapp.db
 whatsapp.db-shm
 whatsapp.db-wal

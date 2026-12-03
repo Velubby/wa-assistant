@@ -33,8 +33,9 @@ dihapus, bot mencari salinan aslinya di cache dan mengirimkannya ke
 Pada anti-delete, media dapat diarsipkan ke Discord melalui webhook: bot
 mengunduh file asli lalu mengunggahnya ke Discord, sehingga WhatsApp hanya
 menerima notifikasi teks. Tanpa `DISCORD_WEBHOOK_URL`, media diteruskan melalui
-`forward_message` seperti biasa. Cache pesan bersifat sementara, sedangkan sesi
-WhatsApp tetap tersimpan di SQLite (`DB_PATH`) dan bertahan setelah restart.
+`forward_message` seperti biasa. Cache pesan bersifat sementara, sedangkan state
+sesi WhatsApp berjalan di RAM dan di-snapshot ke Postgres/Neon (`DATABASE_URL`)
+secara berkala sehingga bertahan setelah restart tanpa disk lokal.
 
 ## Fitur
 
@@ -63,7 +64,8 @@ WhatsApp tetap tersimpan di SQLite (`DB_PATH`) dan bertahan setelah restart.
 - **Perlindungan backlog** — command lama dari antrean offline diabaikan;
   notifikasi backlog dibatasi dan dideduplikasi.
 - **Health check** — endpoint `GET /health` untuk monitoring.
-- **Sesi persisten** — login pairing code atau QR; sesi disimpan di SQLite.
+- **Sesi persisten** — login pairing code atau QR; state protokol disimpan di
+  RAM dan di-snapshot ke Postgres/Neon (`DATABASE_URL`) tanpa disk lokal.
 
 Panduan penggunaan lengkap tersedia di [`rust/bot/USAGE.md`](rust/bot/USAGE.md).
 
@@ -119,12 +121,13 @@ diabaikan.
 ├── LICENSE
 ├── NOTICE
 ├── Dockerfile.rust          # image Docker multi-stage
-├── docker-compose.yml       # deployment Docker dengan volume /data
+├── docker-compose.yml       # deployment Docker (sesi via Postgres/Neon)
 ├── update.sh / update.bat   # helper update untuk deployment Docker
 └── rust/bot/
     ├── Cargo.toml
     ├── Cargo.lock
-    ├── src/main.rs          # seluruh logika bot
+    ├── src/main.rs          # logika bot dan health server
+    ├── src/store.rs         # store diskless: RAM + snapshot Postgres/Neon
     ├── README.md            # ringkasan teknis
     ├── USAGE.md             # panduan lengkap dan troubleshooting
     └── run.bat              # launcher Windows
@@ -148,9 +151,11 @@ docker compose up -d --build
 docker compose logs -f
 ```
 
-Sesi disimpan di named volume `wa-data` yang di-mount ke `/data`. Atur
-`PAIR_PHONE`, `TARGET_JID`, dan `OWNER_JID` di environment host atau sesuaikan
-`docker-compose.yml` sebelum menjalankan compose.
+Sesi tidak memakai volume lokal. Bot menyimpan state protokol di RAM dan
+menuliskannya sebagai snapshot ke Postgres/Neon lewat `DATABASE_URL`; tanpa
+variabel itu sesi hanya ada di RAM dan hilang saat container berhenti. Atur
+`DATABASE_URL`, `PAIR_PHONE`, `TARGET_JID`, dan `OWNER_JID` di environment host
+atau sesuaikan `docker-compose.yml` sebelum menjalankan compose.
 
 Untuk menghentikan service:
 
@@ -166,10 +171,11 @@ cargo build --release
 .\run.bat
 ```
 
-`run.bat` menggunakan port `8787` dan `whatsapp.db` di folder `rust\bot`.
-Konfigurasi pribadi (`OWNER_JID`, `TARGET_JID`, dll.) disimpan di
-`run.local.bat`; file tersebut di-ignore git dan otomatis dipanggil oleh
-`run.bat`.
+`run.bat` menggunakan port `8787`. Sesi memakai `DATABASE_URL` dari environment
+(atau `run.local.bat`); tanpa itu sesi hanya ada di RAM dan perlu pairing ulang
+setelah bot berhenti. Konfigurasi pribadi (`OWNER_JID`, `TARGET_JID`, dll.)
+disimpan di `run.local.bat`; file tersebut di-ignore git dan otomatis dipanggil
+oleh `run.bat`.
 
 Login dengan pairing code:
 
@@ -195,7 +201,8 @@ Menjalankan binary secara langsung:
 PORT=8080 \
 PAIR_PHONE=6281234567890 \
 TARGET_JID=6281234567890@s.whatsapp.net \
-DB_PATH=./whatsapp.db \
+DATABASE_URL=postgresql://user:password@host/db?sslmode=require \
+DB_FLUSH_INTERVAL_SECS=900 \
 ./target/release/wa-bot
 ```
 
@@ -209,7 +216,8 @@ Di Windows, set variabel lingkungan lewat PowerShell lalu jalankan
 | `PAIR_PHONE` | kosong → QR | Nomor untuk login pairing code (format internasional, angka saja). |
 | `TARGET_JID` | akun bot sendiri | Chat tujuan notifikasi, mis. `6281234567890@s.whatsapp.net`. |
 | `PORT` | `8080` | Port HTTP health check. |
-| `DB_PATH` | `whatsapp.db` | Lokasi file sesi SQLite. |
+| `DATABASE_URL` | kosong → RAM saja | Connection string Postgres/Neon untuk snapshot sesi. Tanpa ini sesi hilang saat restart. |
+| `DB_FLUSH_INTERVAL_SECS` | `900` | Interval snapshot sesi ke Postgres/Neon (detik). Snapshot hanya ditulis jika ada perubahan. |
 | `OWNER_JID` | kosong = semua orang | JID yang boleh menjalankan `!antidelete`, `!cache`, dan `!rvo`; pisahkan dengan koma. |
 | `DISCORD_WEBHOOK_URL` | kosong = nonaktif | URL webhook Discord. Jika diset, media yang dihapus diarsipkan ke Discord dan WhatsApp hanya menerima teks. Simpan sebagai secret. |
 | `DISCORD_MAX_FILE_MB` | `20` | Batas ukuran file arsip. Discord free tier 20 MB (Agustus 2026); server boost/Nitro bisa lebih besar. |
@@ -280,13 +288,17 @@ Contoh respons:
   "discord_failed": 0,
   "discord_too_large": 0,
   "discord_skipped": 0,
-  "discord_queue_full": 0
+  "discord_queue_full": 0,
+  "session_persistent": true,
+  "db_flush_interval_secs": 900
 }
 ```
 
-Endpoint mengembalikan `ok` selama proses bot hidup. Endpoint ini tidak
-memverifikasi koneksi WhatsApp; gunakan log dan counter `send_failures` untuk
-mendeteksi masalah pengiriman.
+Endpoint mengembalikan `ok` selama proses bot hidup. Endpoint ini hanya membaca
+state di RAM: tidak memverifikasi koneksi WhatsApp dan tidak pernah query
+Postgres/Neon, jadi ping monitoring tidak membangunkan compute Neon yang sedang
+suspend. Gunakan log dan counter `send_failures` untuk mendeteksi masalah
+pengiriman.
 
 | Field | Arti |
 |---|---|
@@ -308,6 +320,8 @@ mendeteksi masalah pengiriman.
 | `discord_archived` / `discord_failed` | Media yang berhasil diarsipkan / gagal diarsipkan. |
 | `discord_too_large` / `discord_skipped` | Media yang dilewati karena ukuran atau metadata tidak didukung. |
 | `discord_queue_full` | Job yang jatuh ke fallback WhatsApp karena antrean penuh. |
+| `session_persistent` | `true` jika `DATABASE_URL` diset (tanpa query ke database). |
+| `db_flush_interval_secs` | Interval snapshot sesi yang aktif. |
 
 Counter kumulatif bersifat monotonik sejak proses dimulai. Field cache,
 `uptime_secs`, dan `rss_mb` menunjukkan nilai saat ini.
@@ -326,6 +340,12 @@ Counter kumulatif bersifat monotonik sejak proses dimulai. Field cache,
 - **Arsip Discord** — antrean arsip berada di memori, jadi job yang belum
   selesai hilang jika bot restart. Discord juga punya batas ukuran file dan
   retensi; ini bukan backup permanen tanpa batas.
+- **Snapshot sesi berkala** — state protokol ditulis ke Postgres/Neon setiap
+  `DB_FLUSH_INTERVAL_SECS`. Jika proses mati paksa (crash/OOM/`kill -9`),
+  perubahan sejak snapshot terakhir bisa hilang; pairing tetap tersimpan.
+  `SIGTERM` dan Ctrl+C memicu flush terakhir sebelum keluar.
+- **Satu instance per sesi** — jangan jalankan dua proses dengan `DATABASE_URL`
+  yang sama. Keduanya akan berebut koneksi WhatsApp dan saling menimpa snapshot.
 - **Nama pengirim** — menggunakan push name WhatsApp. Nama kontak yang tersimpan
   di buku telepon tidak tersedia melalui library.
 - **Newsletter/channel** — diabaikan karena tidak memiliki nilai anti-delete.
@@ -334,8 +354,9 @@ Counter kumulatif bersifat monotonik sejak proses dimulai. Field cache,
 
 ## Privasi dan keamanan
 
-- Cache anti-delete berada di RAM. SQLite (`DB_PATH`) adalah store sesi/protokol
-  milik library WhatsApp, bukan cache pesan anti-delete.
+- Cache anti-delete berada di RAM. State sesi/protokol WhatsApp juga berjalan di
+  RAM lalu di-snapshot ke Postgres/Neon (`DATABASE_URL`); keduanya bukan cache
+  pesan anti-delete dan tidak disimpan di disk lokal.
 - Notifikasi berisi konten pesan yang dihapus dan dikirim ke `TARGET_JID`.
   Pastikan tujuan tersebut tepercaya.
 - Jika `DISCORD_WEBHOOK_URL` diset, media dan metadata chat ikut dikirim ke

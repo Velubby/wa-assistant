@@ -1,15 +1,26 @@
 # Render blueprint untuk WhatsApp anti-delete bot.
+# Free tier: no persistent disk. The session is kept in RAM and snapshotted to
+# Neon Postgres, so keep the service awake with an external /health ping every
+# 14 minutes (Render spins a free web service down after 15 idle minutes).
 services:
   - type: web
     name: wa-bot
     runtime: docker
     dockerfilePath: ./Dockerfile.rust
     dockerContext: .
-    plan: starter
+    plan: free
     healthCheckPath: /health
     envVars:
       - key: PORT
         value: 8080
+      # Neon (or any Postgres) connection string. Without it the session is
+      # RAM-only and the WhatsApp pairing is lost on every restart.
+      - key: DATABASE_URL
+        sync: false
+      # How often the in-memory session is snapshotted to Neon. 900 seconds
+      # keeps Neon asleep between writes; lower values reduce worst-case loss.
+      - key: DB_FLUSH_INTERVAL_SECS
+        value: "900"
       # WhatsApp number that receives the anti-delete notifications.
       - key: TARGET_JID
         sync: false
@@ -38,11 +49,5 @@ services:
       # Command replies are revoked after this many seconds (0 = keep).
       - key: COMMAND_REPLY_TTL_SECS
         value: 30
-      - key: DB_PATH
-        value: /data/whatsapp.db
       - key: RUST_LOG
         value: info
-    disk:
-      name: wa-data
-      mountPath: /data
-      sizeGB: 1

@@ -7,7 +7,11 @@ cd /d "%~dp0"
 
 if not defined PORT set PORT=8787
 if not defined RUST_LOG set RUST_LOG=warn
+if not defined DB_FLUSH_INTERVAL_SECS set DB_FLUSH_INTERVAL_SECS=900
 if not "%~1"=="" set PAIR_PHONE=%~1
+
+rem Sesi: isi DATABASE_URL (Postgres/Neon) di run.local.bat agar login bertahan.
+rem Kalau kosong, sesi hanya ada di RAM dan hilang saat bot berhenti.
 
 rem Tujuan notifikasi anti-delete.
 rem Kalau tidak diset, bot mengirim ke nomor akunnya sendiri ("pesan ke diri sendiri").
@@ -34,6 +38,11 @@ if defined PAIR_PHONE (
   echo   PAIR_PHONE : %PAIR_PHONE%  ^(pairing code^)
 ) else (
   echo   PAIR_PHONE : -  ^(QR code^)
+)
+if defined DATABASE_URL (
+  echo   Sesi       : Postgres/Neon ^(snapshot tiap %DB_FLUSH_INTERVAL_SECS% detik^)
+) else (
+  echo   Sesi       : RAM saja ^(hilang saat restart^)
 )
 echo ==================================================
 echo.

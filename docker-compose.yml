@@ -9,7 +9,10 @@ services:
       - "${PORT:-8080}:8080"
     environment:
       - PORT=8080
-      - DB_PATH=/data/whatsapp.db
+      # Isi DATABASE_URL (Neon/Postgres) agar sesi bertahan setelah restart.
+      # Kosong = sesi hanya di RAM dan pairing hilang saat container berhenti.
+      - DATABASE_URL
+      - DB_FLUSH_INTERVAL_SECS=900
       - RUST_LOG=info
       - CACHE_MAX=500
       - CACHE_TTL_DAYS=7
@@ -29,8 +32,3 @@ services:
       - DISCORD_MAX_FILE_MB=20
       - DISCORD_INCLUDE_STATUS=false
       - DISCORD_FALLBACK_FORWARD=true
-    volumes:
-      - wa-data:/data
-
-volumes:
-  wa-data:

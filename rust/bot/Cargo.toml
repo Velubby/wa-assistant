@@ -12,10 +12,10 @@ path = "src/main.rs"
 
 [dependencies]
 # Use git version to ensure we get the latest fixes, disable simd feature
-whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "7e5c198e1a25ea405faa7a69a47bc727ea15484c", default-features = false, features = ["tokio-runtime", "tokio-transport", "ureq-client", "sqlite-storage"] }
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "7e5c198e1a25ea405faa7a69a47bc727ea15484c", default-features = false, features = ["tokio-runtime", "tokio-transport", "ureq-client"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "io-util", "time", "sync"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart", "stream"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -25,13 +25,15 @@ anyhow = "1"
 base64 = "0.22"
 axum = "0.7"
 futures = "0.3"
+async-trait = "0.1"
+bincode = "1.3"
+bytes = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "macros"] }
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.8"
 # Renders the pairing QR into the terminal so it can be scanned
 qrcode = "0.14"
 sysinfo = "0.36"
-# Compile SQLite from source: no system sqlite3.lib required on Windows or Render
-libsqlite3-sys = { version = "0.37", features = ["bundled"] }
 
 [profile.release]
 lto = true

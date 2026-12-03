@@ -1,14 +1,10 @@
 # WhatsApp anti-delete bot.
 # Build:  docker build -f Dockerfile.rust -t wa-bot .
-# Run:    docker run -e PORT=8080 -e PAIR_PHONE=628... -v wa-data:/data wa-bot
+# Run:    docker run -e PORT=8080 -e DATABASE_URL=postgres://... wa-bot
+# Without DATABASE_URL the session is RAM-only and pairing is lost on restart.
 
 FROM rust:1-slim-bookworm AS builder
 WORKDIR /build
-
-# Build deps for bundled SQLite + TLS backends
-RUN apt-get update \
- && apt-get install -y --no-install-recommends pkg-config musl-tools \
- && rm -rf /var/lib/apt/lists/*
 
 COPY rust/bot/Cargo.toml rust/bot/Cargo.lock ./
 RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo build --release && rm -rf src
@@ -21,16 +17,16 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
-# Session + SQLite live here; mount a disk on Render for persistence.
-VOLUME ["/data"]
-WORKDIR /data
+# No local session volume: the session lives in RAM and is snapshotted to
+# Postgres/Neon, so the container filesystem can stay ephemeral.
+WORKDIR /app
 
 COPY --from=builder /build/target/release/wa-bot /usr/local/bin/wa-bot
 # Apache-2.0 requires the license and notice with distributed copies.
 COPY LICENSE NOTICE /usr/share/doc/wa-bot/
 
 ENV PORT=8080 \
-    DB_PATH=/data/whatsapp.db \
+    DB_FLUSH_INTERVAL_SECS=900 \
     RUST_LOG=info
 
 EXPOSE 8080

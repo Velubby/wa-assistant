@@ -30,6 +30,10 @@ use whatsapp_rust::upload::UploadOptions;
 use whatsapp_rust::wacore::download::MediaType;
 use whatsapp_rust::wacore_binary::JidExt;
 
+mod store;
+
+use store::PostgresStore;
+
 #[derive(Clone)]
 struct AppState {
     message_cache: Arc<Mutex<MessageCache>>,
@@ -44,6 +48,10 @@ struct AppState {
     commands_restricted: bool,
     /// Discord webhook archive. None when DISCORD_WEBHOOK_URL is unset.
     discord: Option<DiscordArchive>,
+    /// Diskless session backend (RAM + periodic Postgres/Neon snapshot).
+    session_store: PostgresStore,
+    /// How often the session snapshot is flushed, for `/health` only.
+    db_flush_interval_secs: u64,
 }
 
 #[derive(Clone)]
@@ -209,6 +217,9 @@ struct HealthResponse {
     discord_too_large: u64,
     discord_skipped: u64,
     discord_queue_full: u64,
+    /// True when DATABASE_URL is configured (no query is made here).
+    session_persistent: bool,
+    db_flush_interval_secs: u64,
 }
 
 /// Samples this process's resident memory without an external command.
@@ -432,7 +443,24 @@ async fn main() -> Result<()> {
     let port: u16 = std::env::var("PORT")
         .unwrap_or_else(|_| "8080".to_string())
         .parse()?;
-    let db_path = std::env::var("DB_PATH").unwrap_or_else(|_| "whatsapp.db".to_string());
+    // Diskless session: the protocol store runs in RAM and snapshots to
+    // Postgres/Neon every DB_FLUSH_INTERVAL_SECS (default 15 minutes). When
+    // DATABASE_URL is unset, the session is RAM-only (local development).
+    let database_url = std::env::var("DATABASE_URL").ok();
+    let db_flush_interval_secs: u64 = std::env::var("DB_FLUSH_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(900)
+        .max(1);
+    let session_store = PostgresStore::connect(database_url.as_deref()).await?;
+    if session_store.is_persistent() {
+        info!(
+            "Sesi diskless: RAM + snapshot Postgres/Neon tiap {} detik",
+            db_flush_interval_secs
+        );
+    } else {
+        warn!("Sesi hanya di RAM: DATABASE_URL belum diset, login hilang saat restart");
+    }
 
     // Cache shape is configurable. `CACHE_MAX=0` disables the cap entirely and
     // `CACHE_TTL_DAYS=0` disables expiry, so nothing is ever evicted.
@@ -552,6 +580,8 @@ async fn main() -> Result<()> {
         status_cache: Arc::new(Mutex::new(MessageCache::new(500, None))),
         commands_restricted: !owner_jids.is_empty(),
         discord,
+        session_store: session_store.clone(),
+        db_flush_interval_secs,
     };
 
     // Health check server for Render
@@ -568,8 +598,44 @@ async fn main() -> Result<()> {
         }
     });
 
+    // Write-behind flusher. The first device save after pairing wakes it
+    // immediately so a restart does not force another pairing; later saves ride
+    // the normal interval, keeping Neon asleep between snapshots.
+    if session_store.is_persistent() {
+        let flusher = session_store.clone();
+        let interval = Duration::from_secs(db_flush_interval_secs);
+        tokio::spawn(async move {
+            loop {
+                let from_hint = tokio::select! {
+                    _ = tokio::time::sleep(interval) => false,
+                    _ = flusher.wait_for_save_hint() => true,
+                };
+                if let Err(e) = flusher.flush_now().await {
+                    warn!("Flush snapshot sesi gagal: {e}");
+                    // Retry once after a minute: a suspended Neon compute often
+                    // rejects the first connection while waking. If it still
+                    // fails, wait for the normal interval so a down database is
+                    // not hammered.
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    if let Err(e) = flusher.flush_now().await {
+                        warn!("Retry flush snapshot sesi gagal: {e}");
+                    }
+                }
+                if from_hint {
+                    // Pairing writes sync keys and identities shortly after the
+                    // device save. One settle flush captures that tail so an
+                    // immediate restart does not lose the new session.
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    if let Err(e) = flusher.flush_now().await {
+                        warn!("Settle flush setelah pairing gagal: {e}");
+                    }
+                }
+            }
+        });
+    }
+
     let mut builder = Bot::builder()
-        .with_backend(SqliteStore::open(&db_path).await?)
+        .with_backend(session_store.clone())
         .skip_history_sync();
 
     if let Some(phone) = pair_phone {
@@ -1186,9 +1252,70 @@ async fn main() -> Result<()> {
 
     let bot = builder.build().await?;
     info!("Bot built successfully, starting...");
-    bot.run().await;
+    let mut bot = bot.spawn();
+
+    // Render sends SIGTERM on deploy/restart; Ctrl+C covers local runs. The
+    // graceful shutdown flushes the client's last protocol state, then the
+    // final snapshot below stores it in Postgres/Neon before exit.
+    tokio::select! {
+        outcome = &mut bot => {
+            info!("Bot berhenti sendiri: {:?}", outcome);
+        }
+        _ = shutdown_signal() => {
+            info!("Sinyal shutdown diterima, menutup sesi...");
+            let report = bot.shutdown().await;
+            info!("Bot shutdown selesai: {:?}", report.run);
+        }
+    }
+
+    // A Neon compute may need a moment to wake from autosuspend, so give the
+    // last snapshot a second attempt before Render's grace period expires.
+    let mut flushed = !session_store.is_persistent();
+    for attempt in 1..=2 {
+        match session_store.flush_now().await {
+            Ok(()) => {
+                flushed = true;
+                break;
+            }
+            Err(e) => {
+                error!("Flush terakhir snapshot sesi gagal (percobaan {attempt}/2): {e}");
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        }
+    }
+    if flushed && session_store.is_persistent() {
+        info!("Snapshot sesi terakhir sudah ditulis ke Postgres/Neon");
+    }
 
     Ok(())
+}
+
+/// Resolves on SIGTERM (Render) or Ctrl+C (local).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+
+        let mut terminate = match signal(SignalKind::terminate()) {
+            Ok(signal) => signal,
+            Err(error) => {
+                warn!("Gagal memasang handler SIGTERM: {error}");
+                let _ = tokio::signal::ctrl_c().await;
+                return;
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 async fn health_check(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -1240,6 +1367,8 @@ async fn health_check(State(state): State<AppState>) -> Json<HealthResponse> {
         discord_too_large: s.discord_too_large,
         discord_skipped: s.discord_skipped,
         discord_queue_full: s.discord_queue_full,
+        session_persistent: state.session_store.is_persistent(),
+        db_flush_interval_secs: state.db_flush_interval_secs,
     })
 }
 

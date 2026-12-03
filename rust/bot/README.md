@@ -5,7 +5,9 @@ Bot anti-delete WhatsApp yang berjalan sebagai binary mandiri.
 ## What it does
 
 - Connects to WhatsApp Web via [`whatsapp-rust`](https://crates.io/crates/whatsapp-rust)
-  with a SQLite store (`SqliteStore`), so the session survives restarts.
+  with a diskless store: the protocol backend runs in RAM and a background task
+  snapshots it to Postgres/Neon (`DATABASE_URL`), so the session survives
+  restarts without a persistent disk.
 - Logs in with a pairing code when `PAIR_PHONE` is set, otherwise prints a QR code.
 - Caches incoming messages in a bounded in-memory map (500 entries, 7-day TTL,
   true FIFO eviction; edits refresh the entry and its recency).
@@ -56,8 +58,22 @@ cargo test
 ```
 
 Windows needs the MSVC toolchain (`rustup default stable-msvc` plus VS Build
-Tools with the C++ workload); SQLite is compiled from source via the `bundled`
-feature, so no system `sqlite3.lib` is required.
+Tools with the C++ workload). No native database library is required; Postgres
+access uses pure Rust `sqlx` with rustls.
+
+## Session storage (diskless)
+
+The WhatsApp protocol runs against an in-memory backend. Reads and writes never
+touch the network; a background task writes the whole session as one snapshot
+row to Postgres/Neon every `DB_FLUSH_INTERVAL_SECS` (default `900` seconds),
+and only when something changed. The first save after pairing is flushed
+immediately so a restart does not require pairing again. On `SIGTERM` (Render
+deploy/restart) or Ctrl+C, the bot shuts down the client and performs a final
+flush.
+
+`/health` reads RAM only and never queries Postgres, so a monitoring ping does
+not wake a suspended Neon compute. Without `DATABASE_URL`, the session is
+RAM-only and is lost on restart; that mode is intended for local development.
 
 ## Run
 
@@ -65,7 +81,8 @@ feature, so no system `sqlite3.lib` is required.
 PORT=8080 \
 PAIR_PHONE=6281234567890 \
 TARGET_JID=6281234567890@s.whatsapp.net \
-DB_PATH=/data/whatsapp.db \
+DATABASE_URL=postgresql://user:password@host/db?sslmode=require \
+DB_FLUSH_INTERVAL_SECS=900 \
 RUST_LOG=info \
 ./target/release/wa-bot
 ```
@@ -75,7 +92,8 @@ RUST_LOG=info \
 | `PAIR_PHONE` | Phone number for pairing-code login (digits, international). Omit to use a QR code. |
 | `TARGET_JID` | Chat that receives anti-delete notifications. If unset, notifications go to this bot's own account ("message yourself"). Never defaults to a hardcoded number. |
 | `PORT` | HTTP health-check port (default `8080`). |
-| `DB_PATH` | SQLite file holding the WhatsApp session (default `whatsapp.db`). |
+| `DATABASE_URL` | Postgres/Neon connection string. Unset/empty = RAM-only session (lost on restart). |
+| `DB_FLUSH_INTERVAL_SECS` | How often a dirty session snapshot is written to Postgres/Neon (default `900`, minimum `1`). |
 | `OWNER_JID` | Comma-separated JIDs allowed to run `!antidelete`, `!cache`, and `!rvo`. Empty = anyone (legacy). `!ping`/`!stats`/`!help`/`!health`/`!version` are always public. |
 | `DISCORD_WEBHOOK_URL` | Optional Discord webhook. When set, deleted media is uploaded there and WhatsApp receives only a text notification. Keep it secret. |
 | `DISCORD_MAX_FILE_MB` | Max archived file size in MB (default `20`; Discord free tier is 20 MB as of August 2026). |

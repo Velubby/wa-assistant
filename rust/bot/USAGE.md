@@ -31,7 +31,7 @@ Bot ini **hanya** berisi fitur anti-delete. Semua command lama dari bot Node
 | Guard backlog: command lama diabaikan, notifikasi dibatasi | ✅ |
 | Dedup notifikasi saat offline drain terputus | ✅ |
 | Endpoint `GET /health`: uptime, RAM (RSS), dan counter | ✅ |
-| Login pairing code / QR, sesi tersimpan di SQLite | ✅ |
+| Login pairing code / QR, sesi tersimpan di Postgres/Neon (diskless) | ✅ |
 | Cache tanpa batas (`CACHE_MAX=0`, `CACHE_TTL_DAYS=0`) | ✅ opsional |
 | Skip newsletter/channel (tanpa nilai anti-delete) | ✅ |
 | Command lain (downloader, stiker, OCR, Jarvis) | ❌ |
@@ -50,8 +50,9 @@ cd C:\ivan-dev\wa-assistant\rust\bot
 `run.bat` akan:
 
 - memakai port `8787` (bisa diubah lewat `PORT`),
-- memakai `whatsapp.db` di folder itu sebagai sesi,
-- mencetak QR **hanya kalau belum pernah pairing**.
+- menyimpan sesi di Postgres/Neon lewat `DATABASE_URL`; tanpa itu sesi hanya
+  ada di RAM dan hilang saat bot berhenti,
+- mencetak QR **hanya kalau belum ada sesi tersimpan**.
 
 ### Konfigurasi pribadi (`run.local.bat`)
 
@@ -80,7 +81,8 @@ Pairing code (tanpa scan QR):
 | `PORT` | `8080` (`run.bat`: `8787`) | Port HTTP health check |
 | `TARGET_JID` | **nomor akun bot sendiri** | Tujuan notifikasi, format `628xx@s.whatsapp.net` |
 | `PAIR_PHONE` | kosong → QR | Nomor untuk login pairing code |
-| `DB_PATH` | `whatsapp.db` | Lokasi file sesi SQLite |
+| `DATABASE_URL` | kosong → RAM saja | Connection string Postgres/Neon untuk snapshot sesi |
+| `DB_FLUSH_INTERVAL_SECS` | `900` | Interval tulis snapshot sesi (detik); Neon tetap bisa auto-suspend di antaranya |
 | `CACHE_MAX` | `500` | Jumlah pesan maksimum di cache (lihat §4) |
 | `CACHE_TTL_DAYS` | `7` | Umur maksimum entri cache, dalam hari |
 | `COMMAND_MAX_AGE_SECS` | `300` | Command lebih tua dari ini diabaikan (backlog offline) |
@@ -385,7 +387,7 @@ GET http://127.0.0.1:8787/health
 | Notifikasi tidak muncul | Jendela/terminal bot tertutup, atau pesan dikirim sebelum bot start |
 | Notifikasi masuk ke nomor sendiri | Normal kalau `TARGET_JID` belum diset |
 | QR tidak terbaca | Perbesar font console (Properties → Font → Consolas 16) atau pakai pairing code |
-| Diminta pairing terus | `whatsapp.db` hilang/terhapus — pair ulang |
+| Diminta pairing terus | `DATABASE_URL` kosong/gagal ditulis, atau snapshot sesi di Neon terhapus — cek log `Snapshot sesi`, lalu pair ulang |
 | Media gagal tampil | Batasan yang sudah diketahui (lihat §4) |
 | Media tidak masuk Discord | Cek `DISCORD_WEBHOOK_URL`, ukuran file vs `DISCORD_MAX_FILE_MB`, dan log `Discord: gagal arsip` |
 
