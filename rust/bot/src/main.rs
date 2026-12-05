@@ -26,9 +26,12 @@ use whatsapp_rust::download::{DownloadLimits, DownloadParams};
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::send::RevokeType;
+use whatsapp_rust::types::events::UnavailableType;
 use whatsapp_rust::upload::UploadOptions;
 use whatsapp_rust::wacore::download::MediaType;
+use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::wacore_binary::JidExt;
+use whatsapp_rust::ClientProfile;
 
 mod store;
 
@@ -119,6 +122,8 @@ struct Stats {
     media_recovered: u64,
     revoked_ignored_self: u64,
     revoke_misses: u64,
+    /// View-once placeholders WhatsApp withheld from this linked device.
+    view_once_unavailable: u64,
     statuses_captured: u64,
     statuses_recovered: u64,
     /// Commands skipped because they came from the offline backlog.
@@ -155,6 +160,11 @@ struct Stats {
     /// Jobs dropped because the local Discord queue was full or closed.
     discord_queue_full: u64,
 }
+
+/// Cache tag for a view-once whose media WhatsApp withheld from this linked
+/// device. Keeping the placeholder lets a later REVOKE still produce an
+/// anti-delete notification (without the media).
+const VIEW_ONCE_UNAVAILABLE: &str = "view_once_unavailable";
 
 struct MessageCache {
     messages: HashMap<String, CachedMessage>,
@@ -196,6 +206,7 @@ struct HealthResponse {
     media_recovered: u64,
     revoked_ignored_self: u64,
     revoke_misses: u64,
+    view_once_unavailable: u64,
     statuses_captured: u64,
     statuses_recovered: u64,
     commands_restricted: bool,
@@ -748,6 +759,21 @@ async fn main() -> Result<()> {
     };
 
     let pair_phone = std::env::var("PAIR_PHONE").ok();
+    // Since November 2026 WhatsApp withholds view-once media from web-class
+    // companions; phone-class companions still receive it. Pairing as Android
+    // is the only way `!rvo` can recover view-once messages sent by others.
+    // Set COMPANION_PLATFORM=web to get the old behavior back.
+    let companion_platform = std::env::var("COMPANION_PLATFORM")
+        .unwrap_or_else(|_| "android".to_string())
+        .trim()
+        .to_ascii_lowercase();
+    let android_companion = companion_platform != "web";
+    if !matches!(companion_platform.as_str(), "android" | "web") {
+        warn!(
+            "COMPANION_PLATFORM={:?} tidak dikenal; memakai android",
+            companion_platform
+        );
+    }
     let port: u16 = std::env::var("PORT")
         .unwrap_or_else(|_| "8080".to_string())
         .parse()?;
@@ -960,6 +986,55 @@ async fn main() -> Result<()> {
             print_qr(code.as_str());
         });
     }
+
+    // ---- handler 0: cache view-once placeholders ----
+    // A web-class companion only receives <unavailable type="view_once"> for
+    // view-once media sent by others. Caching a placeholder makes a later
+    // delete detectable even though the media itself is not on this device.
+    let stub_cache = state.message_cache.clone();
+    let stub_stats = state.stats.clone();
+    builder = builder.on_event_for(
+        &[EventKind::UndecryptableMessage],
+        move |event: Arc<Event>, _client: Arc<Client>| {
+            let cache = stub_cache.clone();
+            let stats = stub_stats.clone();
+            async move {
+                let Event::UndecryptableMessage(stub) = event.as_ref() else {
+                    return;
+                };
+                if !stub.is_unavailable || stub.unavailable_type != UnavailableType::ViewOnce {
+                    return;
+                }
+
+                let info = &stub.info;
+                let id = info.id.to_string();
+                // The concrete message may already be cached (phone-class
+                // companion) or the stub may be redelivered. Keep the first
+                // entry and count each withheld view-once exactly once.
+                let mut cache = cache.lock().await;
+                if cache.peek(&id).is_some() {
+                    return;
+                }
+                info!(
+                    "View-once dari {} tidak tersedia untuk perangkat tertaut (id={})",
+                    info.source.sender, info.id
+                );
+                cache.insert(CachedMessage {
+                    id,
+                    from: info.source.chat.clone(),
+                    sender: info.source.sender.clone(),
+                    sender_name: sender_name_for(info),
+                    body: "Media view once tidak tersedia untuk perangkat tertaut".to_string(),
+                    msg_type: VIEW_ONCE_UNAVAILABLE.to_string(),
+                    message: Arc::new(wa::Message::default()),
+                    timestamp: info.timestamp.timestamp() as u64,
+                    cached_at: current_timestamp(),
+                });
+                drop(cache);
+                stats.lock().await.view_once_unavailable += 1;
+            }
+        },
+    );
 
     // ---- handler 1: cache incoming messages ----
     let cache_a = state.message_cache.clone();
@@ -1277,6 +1352,7 @@ async fn main() -> Result<()> {
     let cache_c = state.message_cache.clone();
     let status_c = state.status_cache.clone();
     let discord_c = state.discord.clone();
+    let store_c = state.session_store.clone();
     let command_max_age = command_max_age_secs;
     let cooldown = Arc::new(Mutex::new(RecentSet::new(
         2000,
@@ -1292,6 +1368,7 @@ async fn main() -> Result<()> {
         let cooldown = cooldown.clone();
         let owners = owner_jids.clone();
         let discord = discord_c.clone();
+        let store = store_c.clone();
 
         async move {
             // New-style edits are decrypted and rewrapped as
@@ -1501,6 +1578,34 @@ async fn main() -> Result<()> {
                 return;
             }
 
+            if command.eq_ignore_ascii_case("!repair") {
+                match store.clear_snapshot().await {
+                    Ok(()) => {
+                        reply_temporary(
+                            &ctx,
+                            "♻️ *Repair sesi*\n━━━━━━━━━━━━━━━\nSnapshot sesi dihapus. Bot akan restart dan meminta pairing code baru.\n\nHapus perangkat lama di WhatsApp → *Linked devices* dulu, lalu masukkan kode baru dari log Render.",
+                            0,
+                        )
+                        .await;
+                        warn!(
+                            "!repair: snapshot sesi dihapus; keluar untuk pairing ulang sebagai Android companion"
+                        );
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        std::process::exit(1);
+                    }
+                    Err(e) => {
+                        error!("!repair gagal menghapus snapshot sesi: {e}");
+                        reply_temporary(
+                            &ctx,
+                            format!("⚠️ Gagal menghapus sesi: {e}"),
+                            command_reply_ttl_secs,
+                        )
+                        .await;
+                    }
+                }
+                return;
+            }
+
             if command.eq_ignore_ascii_case("!rvo") {
                 // Stealth: jangan pernah balas ke chat asal, berhasil atau tidak.
                 if let Err(e) = handle_rvo(&ctx, target.clone(), &cache).await {
@@ -1553,6 +1658,38 @@ async fn main() -> Result<()> {
 
     let bot = builder.build().await?;
     info!("Bot built successfully, starting...");
+
+    // Pair as a phone-class companion. WhatsApp (November 2026) no longer
+    // fans view-once media out to web-class linked devices; they get an empty
+    // <unavailable type="view_once"> stub. Android companions still receive
+    // the encrypted media, which is what !rvo needs.
+    if android_companion {
+        let client = bot.client();
+        client
+            .set_client_profile(ClientProfile::android("13"))
+            .await;
+        let already_paired = client.pn().is_some();
+        if !already_paired {
+            client
+                .set_device_props(
+                    DevicePropsOverride::new()
+                        .with_os("Android")
+                        .with_platform_type(wa::device_props::PlatformType::ANDROID_PHONE),
+                )
+                .await;
+        }
+        info!(
+            "Companion profile: Android 13 (view-once dari pengguna lain didukung{})",
+            if already_paired {
+                "; sesi lama perlu !repair agar device props Android ikut terdaftar"
+            } else {
+                ""
+            }
+        );
+    } else {
+        info!("Companion profile: Web (view-once dari pengguna lain dibatasi WhatsApp)");
+    }
+
     let mut bot = bot.spawn();
 
     // Render sends SIGTERM on deploy/restart; Ctrl+C covers local runs. The
@@ -1676,6 +1813,7 @@ async fn health_check(State(state): State<AppState>) -> Json<HealthResponse> {
         media_recovered: s.media_recovered,
         revoked_ignored_self: s.revoked_ignored_self,
         revoke_misses: s.revoke_misses,
+        view_once_unavailable: s.view_once_unavailable,
         statuses_captured: s.statuses_captured,
         statuses_recovered: s.statuses_recovered,
         commands_restricted: state.commands_restricted,
@@ -1748,6 +1886,7 @@ fn help_text() -> String {
         "🗂️ *!cache* — ukuran cache",
         "🛡️ *!antidelete* — status / on / off",
         "👁️ *!rvo* — buka media view once (reply pesan)",
+        "♻️ *!repair* — hapus sesi & pairing ulang (Android companion)",
         "",
         "!ping & !stats punya cooldown; balasan command dihapus otomatis.",
     ]
@@ -2317,6 +2456,7 @@ fn message_type_label(kind: &str) -> &'static str {
         "album" => "Album",
         "newsletter_invite" => "Undangan Channel",
         "status" => "Status",
+        "view_once_unavailable" => "View Once (tidak tersedia)",
         _ => "Pesan",
     }
 }
@@ -2333,7 +2473,15 @@ fn is_media_type(kind: &str) -> bool {
 fn is_forwardable_type(kind: &str) -> bool {
     !matches!(
         kind,
-        "text" | "reaction" | "poll_vote" | "call" | "pin" | "keep" | "status" | "other"
+        "text"
+            | "reaction"
+            | "poll_vote"
+            | "call"
+            | "pin"
+            | "keep"
+            | "status"
+            | "other"
+            | "view_once_unavailable"
     )
 }
 
@@ -3269,6 +3417,7 @@ mod tests {
         assert!(is_public_command("!version"));
         assert!(!is_public_command("!antidelete"));
         assert!(!is_public_command("!rvo"));
+        assert!(!is_public_command("!repair"));
         assert!(!is_public_command("!cache"));
         assert!(!is_public_command("!unknown"));
 
@@ -3464,6 +3613,16 @@ mod tests {
         let mut image = image_message();
         image.image_message.as_option_mut().unwrap().view_once = Some(true);
         assert!(view_once_media(&image).is_some());
+    }
+
+    #[test]
+    fn view_once_placeholder_is_reported_but_not_forwarded() {
+        assert_eq!(
+            message_type_label(VIEW_ONCE_UNAVAILABLE),
+            "View Once (tidak tersedia)"
+        );
+        assert!(!is_forwardable_type(VIEW_ONCE_UNAVAILABLE));
+        assert!(!is_media_type(VIEW_ONCE_UNAVAILABLE));
     }
 
     #[test]

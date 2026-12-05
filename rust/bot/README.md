@@ -4,7 +4,7 @@ Bot anti-delete WhatsApp yang berjalan sebagai binary mandiri.
 
 ## What it does
 
-- Connects to WhatsApp Web via [`whatsapp-rust`](https://crates.io/crates/whatsapp-rust)
+- Connects to WhatsApp as a linked device via [`whatsapp-rust`](https://crates.io/crates/whatsapp-rust)
   with a diskless store: the protocol backend runs in RAM and a background task
   snapshots it to Postgres/Neon (`DATABASE_URL`), so the session survives
   restarts without a persistent disk.
@@ -38,13 +38,20 @@ Bot anti-delete WhatsApp yang berjalan sebagai binary mandiri.
 - `!rvo` sends revealed view-once media to the private chat, not the group. It
   never replies in the source chat, whether it succeeds or fails. The quoted
   stanza is resolved from the cache first, so a quote with stripped metadata
-  still works when the bot received the original.
+  still works when the bot received the original. Since November 2026 WhatsApp
+  withholds view-once media from web-class linked devices, so the bot pairs as
+  an Android-style companion by default; those sessions still receive view-once
+  media from other users. A web-paired session only receives a placeholder and
+  must be re-paired once with `!repair`.
+- `!repair` (owner-only) deletes the stored session snapshot and exits so the
+  next Render start requests a fresh pairing code. Use it after switching
+  `COMPANION_PLATFORM`, or when the linked-device entry is stale.
 - Commands older than `COMMAND_MAX_AGE_SECS` (default 300) are ignored, so
   the offline backlog replayed on reconnect cannot trigger stale commands.
   Anti-delete still processes offline messages.
 - When `OWNER_JID` is set (comma-separated), only those JIDs (and the bot's own
-  account) may run `!antidelete`, `!cache`, and `!rvo`; everyone else is ignored
-  silently.
+  account) may run `!antidelete`, `!cache`, `!rvo`, and `!repair`; everyone else
+  is ignored silently.
 - Sender names use the WhatsApp push name; the library exposes no private-chat
   contact store, so saved contact names are unavailable.
 - Backlog notifications are capped per startup (`BACKLOG_MAX_NOTIFICATIONS`)
@@ -103,7 +110,8 @@ RUST_LOG=info \
 | `PORT` | HTTP health-check port (default `8080`). |
 | `DATABASE_URL` | Postgres/Neon connection string. Unset/empty = RAM-only session (lost on restart). |
 | `DB_FLUSH_INTERVAL_SECS` | How often a dirty session snapshot is written to Postgres/Neon (default `900`, minimum `1`). |
-| `OWNER_JID` | Comma-separated JIDs allowed to run `!antidelete`, `!cache`, and `!rvo`. Empty = anyone (legacy). `!ping`/`!stats`/`!help`/`!health`/`!version` are always public. |
+| `COMPANION_PLATFORM` | `android` (default) pairs as a phone-class companion so view-once media from other users is delivered; `web` restores the old web-class profile. Changing it on an already paired session requires `!repair` first. |
+| `OWNER_JID` | Comma-separated JIDs allowed to run `!antidelete`, `!cache`, `!rvo`, and `!repair`. Empty = anyone (legacy). `!ping`/`!stats`/`!help`/`!health`/`!version` are always public. |
 | `DISCORD_WEBHOOK_URL` | Optional Discord webhook. When set, deleted media is uploaded there and WhatsApp receives only a text notification. Keep it secret. |
 | `DISCORD_MAX_FILE_MB` | Max archived file size in MB (default `20`; Discord free tier is 20 MB as of August 2026). |
 | `DISCORD_INCLUDE_STATUS` | Also archive deleted status media (default `false`). |
@@ -118,7 +126,7 @@ RUST_LOG=info \
 ## Scope
 
 This binary implements the anti-delete core plus `!antidelete`, `!ping`,
-`!stats`, `!help`, `!health`, `!version`, `!cache`, and `!rvo`, plus
+`!stats`, `!help`, `!health`, `!version`, `!cache`, `!rvo`, and `!repair`, plus
 edited-message detection and optional Discord media archiving. The old Node.js
 bot has been removed from this repository — the former JavaScript commands
 (downloaders, stickers, OCR, Jarvis AI) are **not** ported yet. See

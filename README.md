@@ -25,7 +25,7 @@ Dibangun dengan Rust dan berjalan sebagai satu binary tanpa runtime tambahan.
 
 ## Ringkasan
 
-Bot terhubung ke WhatsApp Web, menyimpan pesan masuk di cache in-memory yang
+Bot terhubung sebagai perangkat tertaut WhatsApp (multi-device), menyimpan pesan masuk di cache in-memory yang
 dibatasi jumlah dan umurnya, lalu memantau event revoke dan edit. Saat pesan
 dihapus, bot mencari salinan aslinya di cache dan mengirimkannya ke
 `TARGET_JID` beserta metadata pengirim, chat, dan waktu.
@@ -58,7 +58,10 @@ secara berkala sehingga bertahan setelah restart tanpa disk lokal.
 - **Fallback teks** — tipe pesan yang tidak bisa di-forward dikirim sebagai
   ringkasan teks, bukan dibuang.
 - **Command operasional** — `!ping`, `!stats`, `!help`, `!health`, `!version`,
-  `!antidelete`, `!cache`, dan `!rvo`.
+  `!antidelete`, `!cache`, `!rvo`, dan `!repair`.
+- **View-once dari pengguna lain** — bot pairing sebagai companion Android
+  (default) sehingga menerima media view-once yang dikirim orang lain; sesi web
+  lama perlu `!repair` sekali untuk pairing ulang.
 - **Kontrol akses** — command sensitif dapat dibatasi ke `OWNER_JID`;
   non-owner diabaikan tanpa balasan.
 - **Perlindungan backlog** — command lama dari antrean offline diabaikan;
@@ -81,7 +84,8 @@ Panduan penggunaan lengkap tersedia di [`rust/bot/USAGE.md`](rust/bot/USAGE.md).
 | `!antidelete` | Owner\* | Menampilkan status anti-delete. |
 | `!antidelete on` / `!antidelete off` | Owner\* | Mengaktifkan atau mematikan anti-delete. |
 | `!cache` | Owner\* | Menampilkan ukuran cache, TTL, dan RAM. |
-| `!rvo` | Owner\* | Membuka media view-once (image/video/audio); hasil dikirim ke `TARGET_JID`, bukan ke chat asal. |
+| `!rvo` | Owner\* | Membuka media view-once (image/video/audio), termasuk yang dikirim pengguna lain pada companion Android; hasil dikirim ke `TARGET_JID`, bukan ke chat asal. |
+| `!repair` | Owner\* | Menghapus snapshot sesi lalu keluar agar Render melakukan pairing ulang; dipakai setelah pindah ke companion Android atau saat sesi tertaut sudah basi. |
 
 \* Owner-only jika `OWNER_JID` diset. Jika `OWNER_JID` kosong, command tersebut
 terbuka untuk semua orang. `!ping`, `!stats`, `!help`, `!health`, dan `!version`
@@ -218,7 +222,8 @@ Di Windows, set variabel lingkungan lewat PowerShell lalu jalankan
 | `PORT` | `8080` | Port HTTP health check. |
 | `DATABASE_URL` | kosong → RAM saja | Connection string Postgres/Neon untuk snapshot sesi. Tanpa ini sesi hilang saat restart. |
 | `DB_FLUSH_INTERVAL_SECS` | `900` | Interval snapshot sesi ke Postgres/Neon (detik). Snapshot hanya ditulis jika ada perubahan. |
-| `OWNER_JID` | kosong = semua orang | JID yang boleh menjalankan `!antidelete`, `!cache`, dan `!rvo`; pisahkan dengan koma. |
+| `COMPANION_PLATFORM` | `android` | Profil companion saat pairing. `android` menerima view-once dari pengguna lain; `web` = perilaku lama (media ditahan WhatsApp). Sesi yang sudah terpairing perlu `!repair` untuk pindah profil. |
+| `OWNER_JID` | kosong = semua orang | JID yang boleh menjalankan `!antidelete`, `!cache`, `!rvo`, dan `!repair`; pisahkan dengan koma. |
 | `DISCORD_WEBHOOK_URL` | kosong = nonaktif | URL webhook Discord. Jika diset, media yang dihapus diarsipkan ke Discord dan WhatsApp hanya menerima teks. Simpan sebagai secret. |
 | `DISCORD_MAX_FILE_MB` | `20` | Batas ukuran file arsip. Discord free tier 20 MB (Agustus 2026); server boost/Nitro bisa lebih besar. |
 | `DISCORD_INCLUDE_STATUS` | `false` | Ikut mengarsipkan media status yang dihapus. |
@@ -268,6 +273,7 @@ Contoh respons:
   "media_recovered": 0,
   "revoked_ignored_self": 0,
   "revoke_misses": 0,
+  "view_once_unavailable": 0,
   "statuses_captured": 0,
   "statuses_recovered": 0,
   "commands_restricted": false,
@@ -307,6 +313,7 @@ pengiriman.
 | `media_recovered` | Revoke media yang berhasil diteruskan. |
 | `revoked_ignored_self` | Revoke dari akun bot sendiri yang diabaikan. |
 | `revoke_misses` | Revoke yang tidak menemukan pesan aslinya di cache. |
+| `view_once_unavailable` | View-once dari pengguna lain yang diterima sebagai placeholder karena media ditahan WhatsApp dari perangkat tertaut. |
 | `statuses_captured` / `statuses_recovered` | Status yang masuk cache dan berhasil dipulihkan. |
 | `edits_captured` / `edits_recovered` / `edits_missed` | Edit yang terdeteksi, berhasil dipulihkan, dan tidak menemukan parent. |
 | `commands_restricted` | `true` jika `OWNER_JID` diset. |
@@ -349,6 +356,11 @@ Counter kumulatif bersifat monotonik sejak proses dimulai. Field cache,
 - **Nama pengirim** — menggunakan push name WhatsApp. Nama kontak yang tersimpan
   di buku telepon tidak tersedia melalui library.
 - **Newsletter/channel** — diabaikan karena tidak memiliki nilai anti-delete.
+- **View-once** — sejak November 2026 WhatsApp hanya mengirim media view-once
+  dari pengguna lain ke companion kelas ponsel. Bot pairing sebagai Android
+  secara default; sesi web lama harus `!repair` untuk pairing ulang. Pairing
+  Android ini eksperimental dan bisa ditutup WhatsApp kapan saja;
+  `COMPANION_PLATFORM=web` mengembalikan perilaku lama.
 - **Command lama** — `!yt`, `!ig`, `!sticker`, `!ocr`, `!jarvis`, dan command
   lain dari bot Node sebelumnya belum tersedia.
 
@@ -361,8 +373,8 @@ Counter kumulatif bersifat monotonik sejak proses dimulai. Field cache,
   Pastikan tujuan tersebut tepercaya.
 - Jika `DISCORD_WEBHOOK_URL` diset, media dan metadata chat ikut dikirim ke
   Discord. Gunakan channel privat dan perlakukan URL webhook sebagai secret.
-- Gunakan `OWNER_JID` untuk membatasi `!antidelete`, `!cache`, dan `!rvo`.
-  Non-owner diabaikan tanpa balasan.
+- Gunakan `OWNER_JID` untuk membatasi `!antidelete`, `!cache`, `!rvo`, dan
+  `!repair`. Non-owner diabaikan tanpa balasan.
 - Tidak ada nomor tujuan yang di-hardcode. Jika `TARGET_JID` kosong, notifikasi
   dikirim ke akun bot sendiri.
 - Gunakan bot hanya pada chat yang Anda miliki atau yang telah memberikan izin.

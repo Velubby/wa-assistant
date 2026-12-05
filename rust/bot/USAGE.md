@@ -22,10 +22,11 @@ Bot ini **hanya** berisi fitur anti-delete. Semua command lama dari bot Node
 | `!version` — versi bot | ✅ |
 | `!cache` — ukuran cache (khusus owner) | ✅ |
 | `!rvo` — buka media view once (download + re-upload), hasil ke chat pribadi | ✅ image, video, audio |
+| `!repair` — hapus sesi & pairing ulang sebagai Android companion (khusus owner) | ✅ |
 | Deteksi pesan diedit + notifikasi sebelum/sesudah | ✅ |
 | Semua tipe pesan dikenali (lokasi, kontak, polling, tombol, dll.) | ✅ |
 | `!ping`, `!stats`, `!help`, `!health`, `!version` terbuka untuk semua | ✅ |
-| `!antidelete`, `!cache` & `!rvo` hanya untuk `OWNER_JID` (opsional) | ✅ |
+| `!antidelete`, `!cache`, `!rvo` & `!repair` hanya untuk `OWNER_JID` (opsional) | ✅ |
 | `!rvo` stealth: tanpa balasan di chat asal | ✅ |
 | Cooldown command publik + balasan command dihapus otomatis | ✅ |
 | Guard backlog: command lama diabaikan, notifikasi dibatasi | ✅ |
@@ -83,12 +84,13 @@ Pairing code (tanpa scan QR):
 | `PAIR_PHONE` | kosong → QR | Nomor untuk login pairing code |
 | `DATABASE_URL` | kosong → RAM saja | Connection string Postgres/Neon untuk snapshot sesi |
 | `DB_FLUSH_INTERVAL_SECS` | `900` | Interval tulis snapshot sesi (detik); Neon tetap bisa auto-suspend di antaranya |
+| `COMPANION_PLATFORM` | `android` | Profil companion saat pairing: `android` menerima view-once dari pengguna lain; `web` = perilaku lama (view-once dibatasi WhatsApp). Sesi yang sudah terpairing perlu `!repair` untuk pindah profil |
 | `CACHE_MAX` | `500` | Jumlah pesan maksimum di cache (lihat §4) |
 | `CACHE_TTL_DAYS` | `7` | Umur maksimum entri cache, dalam hari |
 | `COMMAND_MAX_AGE_SECS` | `300` | Command lebih tua dari ini diabaikan (backlog offline) |
 | `COMMAND_COOLDOWN_SECS` | `5` | Jeda minimum antar `!ping`/`!stats` dari pengirim yang sama (`0` = nonaktif) |
 | `COMMAND_REPLY_TTL_SECS` | `30` | Balasan command dihapus otomatis setelah ini (`0` = tetap) |
-| `OWNER_JID` | kosong = semua orang | Daftar JID yang boleh menjalankan `!antidelete`, `!cache`, dan `!rvo`, pisahkan koma |
+| `OWNER_JID` | kosong = semua orang | Daftar JID yang boleh menjalankan `!antidelete`, `!cache`, `!rvo`, dan `!repair`, pisahkan koma |
 | `DISCORD_WEBHOOK_URL` | kosong = nonaktif | URL webhook Discord untuk arsip media; simpan sebagai secret |
 | `DISCORD_MAX_FILE_MB` | `20` | Batas ukuran file arsip (Discord free tier 20 MB per Agustus 2026) |
 | `DISCORD_INCLUDE_STATUS` | `false` | Ikut mengarsipkan media status yang dihapus |
@@ -126,6 +128,7 @@ Bot memproses command berikut (tidak peka huruf besar/kecil):
 | `!antidelete 1` / `true` / `enable` | Sama dengan `on` |
 | `!antidelete 0` / `false` / `disable` | Sama dengan `off` |
 | `!rvo` (reply pesan view once) | Download media view once, upload ulang dengan kunci bot, kirim ke chat pribadi — tanpa balasan di chat asal |
+| `!repair` | Hapus snapshot sesi lalu keluar; Render me-restart bot dan meminta pairing code baru (khusus owner) |
 
 Balasan command publik (`!ping`, `!stats`, `!help`, `!health`, `!version`)
 dihapus otomatis setelah `COMMAND_REPLY_TTL_SECS` detik. `!antidelete` dan
@@ -176,8 +179,8 @@ Contoh:
 semua orang**, termasuk saat `OWNER_JID` diset.
 
 Kalau `OWNER_JID` diset, hanya JID tersebut (dan akun bot sendiri) yang boleh
-menjalankan `!antidelete`, `!cache`, dan `!rvo`. Pesan dari nomor lain diabaikan
-**tanpa balasan** (stealth), termasuk kalau format command-nya salah.
+menjalankan `!antidelete`, `!cache`, `!rvo`, dan `!repair`. Pesan dari nomor lain
+diabaikan **tanpa balasan** (stealth), termasuk kalau format command-nya salah.
 
 ```bat
 set OWNER_JID=628111@s.whatsapp.net
@@ -186,7 +189,7 @@ set OWNER_JID=628111@s.whatsapp.net,628222@s.whatsapp.net
 ```
 
 Kalau `OWNER_JID` kosong, semua orang bisa menjalankan `!antidelete`, `!cache`,
-dan `!rvo` — bot menulis peringatan di log saat startup.
+`!rvo`, dan `!repair` — bot menulis peringatan di log saat startup.
 
 `!ping` dan `!stats` punya cooldown per pengirim+chat (`COMMAND_COOLDOWN_SECS`,
 default 5 detik). Command yang masuk saat cooldown aktif diabaikan tanpa balasan,
@@ -223,6 +226,18 @@ Notifikasi anti-delete dari backlog juga dibatasi supaya tidak membanjiri chat:
 - **Tidak ada balasan apa pun di chat asal**, baik berhasil maupun gagal.
   Kalau metadata tidak lengkap atau proses gagal, penyebabnya hanya dicatat
   di log bot.
+- Sejak November 2026 WhatsApp tidak lagi mengirim media view-once ke companion
+  kelas web; perangkat hanya menerima placeholder `<unavailable>`. Karena itu
+  bot sekarang pairing sebagai companion Android (`COMPANION_PLATFORM=android`,
+  default). Sesi lama yang sudah terpairing sebagai web **tidak** bisa berubah
+  profil tanpa pairing ulang: jalankan `!repair`, hapus perangkat lama di
+  WhatsApp → *Linked devices*, lalu masukkan pairing code baru dari log.
+- Kalau `!repair` dijalankan, snapshot sesi di Postgres dihapus lebih dulu dan
+  bot keluar dengan kode 1 supaya Render me-restart-nya. Kalau penghapusan
+  gagal, bot membalas error dan tetap berjalan.
+- Pairing sebagai Android masih eksperimental; kalau WhatsApp menutup celah ini
+  di kemudian hari, set `COMPANION_PLATFORM=web` dan `!rvo` hanya bisa membuka
+  view-once yang dikirim ke akun bot sendiri.
 
 ### Catatan arsip Discord
 
@@ -355,6 +370,7 @@ GET http://127.0.0.1:8787/health
   "media_recovered": 0,
   "revoked_ignored_self": 0,
   "revoke_misses": 0,
+  "view_once_unavailable": 0,
   "statuses_captured": 0,
   "statuses_recovered": 0,
   "commands_restricted": true,
@@ -391,6 +407,7 @@ GET http://127.0.0.1:8787/health
 | `media_recovered` | Bagian dari `recovered` yang berupa media |
 | `revoked_ignored_self` | Revoke oleh akun bot sendiri yang diabaikan |
 | `revoke_misses` | Revoke yang tidak ketemu di cache (misal pesan sebelum start / sudah terbuang) |
+| `view_once_unavailable` | View-once dari pengguna lain yang hanya diterima sebagai placeholder (media ditahan WhatsApp dari perangkat tertaut) |
 | `commands_restricted` | `true` = `OWNER_JID` diset, command owner dibatasi |
 | `commands_skipped` / `commands_denied` | Command backlog lama / dari non-owner yang diabaikan |
 | `commands_cooldown` | Command publik yang diabaikan karena cooldown |
@@ -417,6 +434,7 @@ GET http://127.0.0.1:8787/health
 | Diminta pairing terus | `DATABASE_URL` kosong/gagal ditulis, atau snapshot sesi di Neon terhapus — cek log `Snapshot sesi`, lalu pair ulang |
 | Log `Got LoggedOut connect failure` (401) | Sesi tersimpan sudah tidak berlaku (device di-unlink/ditolak server). Build terbaru menghapus snapshot otomatis; restart service sekali lagi untuk pairing ulang. Kalau masih lama, hapus manual: `DELETE FROM wa_bot_state;` |
 | Media gagal tampil | Batasan yang sudah diketahui (lihat §4) |
+| `!rvo` gagal untuk view-once orang lain, log/`!health` menaikkan `view_once_unavailable` | Sesi masih companion web. Jalankan `!repair`, hapus perangkat lama di WhatsApp → *Linked devices*, lalu masukkan pairing code baru dari log Render |
 | Media tidak masuk Discord | Cek `DISCORD_WEBHOOK_URL`, ukuran file vs `DISCORD_MAX_FILE_MB`, dan log `Discord: gagal arsip` |
 
 Untuk melihat log koneksi:
