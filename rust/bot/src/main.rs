@@ -447,8 +447,17 @@ fn format_datetime_id(now: chrono::DateTime<chrono::Utc>) -> String {
 
 /// Age of the incoming message: phone -> WhatsApp -> bot.
 fn message_latency_ms(info: &MessageInfo) -> i64 {
-    chrono::Utc::now()
-        .signed_duration_since(info.timestamp)
+    let now = chrono::Utc::now();
+    // The envelope's `sts` attribute carries microseconds; the `t` attribute
+    // (and therefore `info.timestamp`) only has second precision.
+    if let Some(server_us) = info.server_timestamp_us {
+        let elapsed_us = now.timestamp_micros() - server_us;
+        // Ignore implausible values (unit/clock mismatch) and fall back.
+        if (0..86_400_000_000).contains(&elapsed_us) {
+            return elapsed_us / 1000;
+        }
+    }
+    now.signed_duration_since(info.timestamp)
         .num_milliseconds()
         .max(0)
 }
