@@ -388,6 +388,7 @@ GET http://127.0.0.1:8787/health
 | Notifikasi masuk ke nomor sendiri | Normal kalau `TARGET_JID` belum diset |
 | QR tidak terbaca | Perbesar font console (Properties → Font → Consolas 16) atau pakai pairing code |
 | Diminta pairing terus | `DATABASE_URL` kosong/gagal ditulis, atau snapshot sesi di Neon terhapus — cek log `Snapshot sesi`, lalu pair ulang |
+| Log `Got LoggedOut connect failure` (401) | Sesi tersimpan sudah tidak berlaku (device di-unlink/ditolak server). Build terbaru menghapus snapshot otomatis; restart service sekali lagi untuk pairing ulang. Kalau masih lama, hapus manual: `DELETE FROM wa_bot_state;` |
 | Media gagal tampil | Batasan yang sudah diketahui (lihat §4) |
 | Media tidak masuk Discord | Cek `DISCORD_WEBHOOK_URL`, ukuran file vs `DISCORD_MAX_FILE_MB`, dan log `Discord: gagal arsip` |
 

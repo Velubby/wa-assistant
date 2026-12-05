@@ -1257,8 +1257,28 @@ async fn main() -> Result<()> {
     // Render sends SIGTERM on deploy/restart; Ctrl+C covers local runs. The
     // graceful shutdown flushes the client's last protocol state, then the
     // final snapshot below stores it in Postgres/Neon before exit.
+    let mut session_rejected = false;
     tokio::select! {
         outcome = &mut bot => {
+            // A stored session can be invalidated from the phone (unlinked) or
+            // rejected by the server. Keeping it would make every restart load
+            // the same dead device and fail with 401 before pairing. Delete it
+            // so the next start offers a fresh pairing code instead.
+            session_rejected = matches!(
+                &outcome,
+                BotRunOutcome::Completed(RunCompletionReason::AutoReconnectDisabled {
+                    protocol_error: Some(ProtocolTerminalReason::ConnectFailure(reason)),
+                    ..
+                }) if reason.is_logged_out()
+            ) || matches!(
+                &outcome,
+                BotRunOutcome::Completed(RunCompletionReason::AutoReconnectDisabled {
+                    protocol_error: Some(ProtocolTerminalReason::Conflict(
+                        ConflictKind::DeviceRemoved
+                    )),
+                    ..
+                })
+            );
             info!("Bot berhenti sendiri: {:?}", outcome);
         }
         _ = shutdown_signal() => {
@@ -1268,25 +1288,34 @@ async fn main() -> Result<()> {
         }
     }
 
-    // A Neon compute may need a moment to wake from autosuspend, so give the
-    // last snapshot a second attempt before Render's grace period expires.
-    let mut flushed = !session_store.is_persistent();
-    for attempt in 1..=2 {
-        match session_store.flush_now().await {
-            Ok(()) => {
-                flushed = true;
-                break;
-            }
-            Err(e) => {
-                error!("Flush terakhir snapshot sesi gagal (percobaan {attempt}/2): {e}");
-                if attempt < 2 {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+    if session_rejected {
+        match session_store.clear_snapshot().await {
+            Ok(()) => warn!(
+                "Sesi WhatsApp ditolak server (logout/device removed). Snapshot dihapus; restart akan pairing ulang."
+            ),
+            Err(e) => error!("Gagal menghapus snapshot sesi yang ditolak: {e}"),
+        }
+    } else {
+        // A Neon compute may need a moment to wake from autosuspend, so give the
+        // last snapshot a second attempt before Render's grace period expires.
+        let mut flushed = !session_store.is_persistent();
+        for attempt in 1..=2 {
+            match session_store.flush_now().await {
+                Ok(()) => {
+                    flushed = true;
+                    break;
+                }
+                Err(e) => {
+                    error!("Flush terakhir snapshot sesi gagal (percobaan {attempt}/2): {e}");
+                    if attempt < 2 {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
                 }
             }
         }
-    }
-    if flushed && session_store.is_persistent() {
-        info!("Snapshot sesi terakhir sudah ditulis ke Postgres/Neon");
+        if flushed && session_store.is_persistent() {
+            info!("Snapshot sesi terakhir sudah ditulis ke Postgres/Neon");
+        }
     }
 
     Ok(())

@@ -71,6 +71,12 @@ immediately so a restart does not require pairing again. On `SIGTERM` (Render
 deploy/restart) or Ctrl+C, the bot shuts down the client and performs a final
 flush.
 
+Snapshots written before pairing finished (no registered phone number) are
+discarded at startup, so they cannot make the next run attempt to log in with a
+half-registered device. If WhatsApp invalidates the stored session (401 logout
+or the device is unlinked from the phone), the snapshot is deleted; the next
+start prints a fresh pairing code instead of retrying the dead session.
+
 `/health` reads RAM only and never queries Postgres, so a monitoring ping does
 not wake a suspended Neon compute. Without `DATABASE_URL`, the session is
 RAM-only and is lost on restart; that mode is intended for local development.

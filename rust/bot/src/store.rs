@@ -101,6 +101,10 @@ struct Persist {
     /// The first device save (pairing) is flushed promptly instead of waiting
     /// for the interval, so a restart does not force the user to pair again.
     first_flush_done: AtomicBool,
+    /// Set when WhatsApp invalidated the stored session (401 logout or a
+    /// `device_removed` conflict). Later flushes are suppressed so shutdown
+    /// cannot recreate the row that was just deleted.
+    invalidated: AtomicBool,
     save_hint: Notify,
 }
 
@@ -129,6 +133,7 @@ impl PostgresStore {
                 flush_gate: Mutex::new(()),
                 write_gate: Mutex::new(()),
                 first_flush_done: AtomicBool::new(true),
+                invalidated: AtomicBool::new(false),
                 save_hint: Notify::new(),
             }),
         }
@@ -180,22 +185,40 @@ impl PostgresStore {
         let (snapshot, persisted_device) = match row {
             Some(row) => {
                 let payload: Vec<u8> = row.try_get("payload")?;
-                let snapshot: Snapshot = bincode::deserialize(&payload)
+                let mut snapshot: Snapshot = bincode::deserialize(&payload)
                     .context("snapshot sesi di Postgres/Neon rusak (bincode)")?;
-                replay(&inner, &snapshot).await?;
-                let mut snapshot = snapshot;
-                // The in-memory backend stamps replayed base keys, sent
-                // messages, and pending inbound rows with the current time.
-                // Mirror that in the shadow; keeping the old timestamps would
-                // let a later retention sweep drop rows the live backend still
-                // holds, and lose them on the next restart.
-                reset_replay_timestamps(&mut snapshot);
-                let has_device = snapshot.device.is_some();
-                info!(
-                    "Snapshot sesi dimuat dari Postgres/Neon ({} bytes)",
-                    payload.len()
-                );
-                (snapshot, has_device)
+
+                // A snapshot whose device has no phone number (pn) was written
+                // before pairing completed: the backend materializes a default
+                // device row at client startup, and an early flush can save it.
+                // Replaying that device makes the next start attempt to
+                // authenticate an unregistered session, which the server
+                // rejects with 401 forever. Treat it as an empty database.
+                if !snapshot.device.as_ref().is_some_and(Device::is_registered) {
+                    warn!(
+                        "Snapshot sesi di Postgres/Neon belum terdaftar ({} bytes); dihapus, mulai pairing baru",
+                        payload.len()
+                    );
+                    sqlx::query(&format!("DELETE FROM {SNAPSHOT_TABLE} WHERE id = $1"))
+                        .bind(SNAPSHOT_ID)
+                        .execute(&pool)
+                        .await
+                        .context("gagal menghapus snapshot sesi yang belum terdaftar")?;
+                    (Snapshot::default(), false)
+                } else {
+                    replay(&inner, &snapshot).await?;
+                    // The in-memory backend stamps replayed base keys, sent
+                    // messages, and pending inbound rows with the current time.
+                    // Mirror that in the shadow; keeping the old timestamps would
+                    // let a later retention sweep drop rows the live backend still
+                    // holds, and lose them on the next restart.
+                    reset_replay_timestamps(&mut snapshot);
+                    info!(
+                        "Snapshot sesi dimuat dari Postgres/Neon ({} bytes)",
+                        payload.len()
+                    );
+                    (snapshot, true)
+                }
             }
             None => {
                 info!("Postgres/Neon kosong: sesi baru akan dipairing");
@@ -216,6 +239,7 @@ impl PostgresStore {
                 // A restored session is already safe on Neon; only a fresh
                 // pairing needs the early wake-up.
                 first_flush_done: AtomicBool::new(persisted_device),
+                invalidated: AtomicBool::new(false),
                 save_hint: Notify::new(),
             }),
         })
@@ -250,6 +274,9 @@ impl PostgresStore {
             return Ok(());
         };
         let _flush = self.persist.flush_gate.lock().await;
+        if self.persist.invalidated.load(Ordering::Acquire) {
+            return Ok(());
+        }
 
         let (payload, has_device) = {
             let mut cache = self.persist.cache.lock().await;
@@ -297,6 +324,34 @@ impl PostgresStore {
                     .context("gagal menulis snapshot sesi ke Postgres/Neon"))
             }
         }
+    }
+
+    /// Delete the persisted snapshot and refuse further flushes in this
+    /// process.
+    ///
+    /// Called when WhatsApp rejects the stored credentials (401 logout or a
+    /// `device_removed` conflict). Without this, the next start would replay
+    /// the same dead device and the bot could never offer a fresh pairing.
+    pub async fn clear_snapshot(&self) -> AnyResult<()> {
+        self.persist.invalidated.store(true, Ordering::Release);
+        let Some(pool) = self.persist.pool.as_ref() else {
+            let mut cache = self.persist.cache.lock().await;
+            cache.snapshot = Snapshot::default();
+            cache.dirty = false;
+            return Ok(());
+        };
+        let _flush = self.persist.flush_gate.lock().await;
+
+        sqlx::query(&format!("DELETE FROM {SNAPSHOT_TABLE} WHERE id = $1"))
+            .bind(SNAPSHOT_ID)
+            .execute(pool)
+            .await
+            .context("gagal menghapus snapshot sesi dari Postgres/Neon")?;
+
+        let mut cache = self.persist.cache.lock().await;
+        cache.snapshot = Snapshot::default();
+        cache.dirty = false;
+        Ok(())
     }
 }
 
