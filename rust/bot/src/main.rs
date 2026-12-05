@@ -462,10 +462,22 @@ fn message_latency_ms(info: &MessageInfo) -> i64 {
         .max(0)
 }
 
-fn system_report(title: &str, started: &Instant, latency_ms: i64) -> String {
+/// Quick liveness card: latency, local time, bot uptime and process RAM.
+fn ping_report(started: &Instant, latency_ms: i64) -> String {
+    format!(
+        "🏓 *Pong!*\n━━━━━━━━━━━━━━━\n📡 Latency: {} ms\n🕐 Waktu: {}\n⏱️ Uptime: {}\n💾 RAM Bot: {:.1} MB\n\n✅ Status: Online",
+        latency_ms,
+        format_datetime_id(chrono::Utc::now()),
+        format_uptime(started.elapsed().as_secs()),
+        rss_mb(),
+    )
+}
+
+/// Full resource card: host/CPU, cgroup memory and load average.
+fn stats_report(started: &Instant, latency_ms: i64) -> String {
     let snapshot = system_snapshot();
     let mut report = format!(
-        "{title}\n━━━━━━━━━━━━━━━\n📡 Latency: {} ms\n🕐 Waktu: {}\n\n🤖 *BOT INFO*\n├ Uptime Bot: {}\n├ Versi: v{}\n└ Platform: {} ({})\n",
+        "📊 *Statistik Bot*\n━━━━━━━━━━━━━━━\n📡 Latency: {} ms\n🕐 Waktu: {}\n\n🤖 *BOT INFO*\n├ Uptime Bot: {}\n├ Versi: v{}\n└ Platform: {} ({})\n",
         latency_ms,
         format_datetime_id(chrono::Utc::now()),
         format_uptime(started.elapsed().as_secs()),
@@ -1341,7 +1353,7 @@ async fn main() -> Result<()> {
                 let latency = message_latency_ms(&ctx.info);
                 reply_temporary(
                     &ctx,
-                    system_report("🏓 *Pong!*", &started, latency),
+                    ping_report(&started, latency),
                     command_reply_ttl_secs,
                 )
                 .await;
@@ -1352,7 +1364,7 @@ async fn main() -> Result<()> {
                 let latency = message_latency_ms(&ctx.info);
                 reply_temporary(
                     &ctx,
-                    system_report("📊 *Statistik Bot*", &started, latency),
+                    stats_report(&started, latency),
                     command_reply_ttl_secs,
                 )
                 .await;
@@ -1719,8 +1731,8 @@ fn help_text() -> String {
     [
         "🤖 *Bantuan wa-bot*",
         "━━━━━━━━━━━━━━━",
-        "🏓 *!ping* — latency & resource bot",
-        "📊 *!stats* — uptime, CPU, RAM, latency",
+        "🏓 *!ping* — latency, uptime & RAM bot",
+        "📊 *!stats* — CPU, RAM, load & info server",
         "🩺 *!health* — status & counter",
         "ℹ️ *!version* — versi bot",
         "",
@@ -3187,6 +3199,23 @@ mod tests {
             format_datetime_id(new_year),
             "Kamis, 01 Januari 1970 pukul 07.00.00"
         );
+    }
+
+    #[test]
+    fn ping_is_compact_and_stats_is_detailed() {
+        let started = Instant::now();
+
+        let ping = ping_report(&started, 419);
+        assert!(ping.contains("📡 Latency: 419 ms"));
+        assert!(ping.contains("RAM Bot"));
+        assert!(!ping.contains("CPU Usage"));
+        assert!(!ping.contains("SERVER INFO"));
+
+        let stats = stats_report(&started, 419);
+        assert!(stats.contains("📊 *Statistik Bot*"));
+        assert!(stats.contains("🖥️ *SERVER INFO*"));
+        assert!(stats.contains("📊 *RESOURCE USAGE*"));
+        assert!(stats.contains("📡 Latency: 419 ms"));
     }
 
     #[test]

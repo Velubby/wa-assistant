@@ -27,10 +27,10 @@ Bot anti-delete WhatsApp yang berjalan sebagai binary mandiri.
   cached parent, and sends a before/after notification when anti-delete is on.
 - Serves `GET /health` on `0.0.0.0:$PORT` for monitoring.
 - `!antidelete on|off` toggles the feature at runtime (default: on).
-- `!ping` and `!stats` reply with latency, uptime, host/CPU info, and
-  cgroup-aware RAM usage (so Render's 512 MB limit is shown, not the host's
-  full RAM). `!help`, `!health`, and `!version` are also public. All five are
-  open to everyone, even when `OWNER_JID` is set.
+- `!ping` is the quick card (latency, uptime, bot RAM); `!stats` is the full
+  host report (CPU, host/server uptime, load average, and cgroup-aware RAM so
+  Render's 512 MB limit is shown). `!help`, `!health`, and `!version` are also
+  public. All five are open to everyone, even when `OWNER_JID` is set.
 - Public `!ping`/`!stats` have a per-sender+chat cooldown
   (`COMMAND_COOLDOWN_SECS`), and command replies are revoked after
   `COMMAND_REPLY_TTL_SECS`.

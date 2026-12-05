@@ -15,8 +15,8 @@ Bot ini **hanya** berisi fitur anti-delete. Semua command lama dari bot Node
 | Anti-delete **status WhatsApp** (`status@broadcast`) | ✅ |
 | Nama grup asli di notifikasi | ✅ |
 | `!antidelete on` / `off` | ✅ |
-| `!stats` — uptime, CPU, RAM (cgroup-aware), dan latency | ✅ |
-| `!ping` — Pong + latency, CPU, RAM, dan info server | ✅ |
+| `!stats` — CPU, RAM (cgroup-aware), load, dan info server | ✅ |
+| `!ping` — Pong + latency, uptime, dan RAM bot | ✅ |
 | `!help` — daftar command | ✅ |
 | `!health` — ringkasan status & counter | ✅ |
 | `!version` — versi bot | ✅ |
@@ -114,8 +114,8 @@ Bot memproses command berikut (tidak peka huruf besar/kecil):
 
 | Perintah | Efek |
 |---|---|
-| `!stats` | Balas uptime, CPU, RAM, dan latency |
-| `!ping` | Balas `Pong!` + latency, CPU, RAM, dan info server |
+| `!stats` | Balas CPU, RAM, load, uptime server, dan info host |
+| `!ping` | Balas `Pong!` + latency, uptime, dan RAM bot |
 | `!help` | Daftar command yang tersedia |
 | `!health` | Ringkasan status, cache, dan counter |
 | `!version` | Versi bot |
@@ -138,6 +138,14 @@ Contoh:
                      Status: ✅ Aktif
                      Ubah: !antidelete on | !antidelete off
 !antidelete off    → 🛡️ Anti-delete: ⛔ Nonaktif
+!ping              → 🏓 Pong!
+                     ━━━━━━━━━━━━━━━
+                     📡 Latency: 419 ms
+                     🕐 Waktu: Jumat, 05 Desember 2026 pukul 15.04.12
+                     ⏱️ Uptime: 1m 23s
+                     💾 RAM Bot: 98.7 MB
+
+                     ✅ Status: Online
 !stats             → 📊 Statistik Bot
                      📡 Latency: 419 ms
                      🕐 Waktu: Jumat, 05 Desember 2026 pukul 15.04.12
@@ -160,7 +168,6 @@ Contoh:
                      └ RAM Bot: 98.7 MB
 
                      ✅ Status: Online
-!ping              → 🏓 Pong! (format laporan sama dengan !stats)
 ```
 
 ### Keamanan command
