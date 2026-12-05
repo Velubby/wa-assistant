@@ -591,6 +591,14 @@ impl MessageCache {
         found
     }
 
+    /// Returns a clone without removing the entry (used by !rvo, which must
+    /// not consume a message that anti-delete may still need).
+    fn peek(&mut self, id: &str) -> Option<CachedMessage> {
+        let now = current_timestamp();
+        self.purge_expired(now);
+        self.messages.get(id).cloned()
+    }
+
     /// Applies an edit to the cached parent and returns the previous entry.
     fn update_from_edit(&mut self, id: &str, edited: &wa::Message) -> Option<CachedMessage> {
         let now = current_timestamp();
@@ -1495,7 +1503,7 @@ async fn main() -> Result<()> {
 
             if command.eq_ignore_ascii_case("!rvo") {
                 // Stealth: jangan pernah balas ke chat asal, berhasil atau tidak.
-                if let Err(e) = handle_rvo(&ctx, target.clone()).await {
+                if let Err(e) = handle_rvo(&ctx, target.clone(), &cache).await {
                     warn!("RVO gagal: {e}");
                 }
                 return;
@@ -2908,128 +2916,166 @@ async fn send_archive_notification(
     Ok(())
 }
 
+/// Follows device-sent, ephemeral, caption and edit envelopes plus every
+/// view-once wrapper. Returns the innermost message and whether a view-once
+/// wrapper was seen: WhatsApp does not always set the inline `view_once` flag
+/// on the inner media, especially inside `viewOnceMessageV2Extension`.
+fn unwrap_view_once(msg: &wa::Message) -> (&wa::Message, bool) {
+    let mut current = msg;
+    let mut wrapped = false;
+    for _ in 0..8 {
+        let next = current
+            .device_sent_message
+            .as_option()
+            .and_then(|w| w.message.as_option())
+            .or_else(|| {
+                current
+                    .ephemeral_message
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            })
+            .or_else(|| {
+                current
+                    .document_with_caption_message
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            })
+            .or_else(|| {
+                current
+                    .edited_message
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            });
+        if let Some(inner) = next {
+            current = inner;
+            continue;
+        }
+
+        let next = current
+            .view_once_message
+            .as_option()
+            .and_then(|w| w.message.as_option())
+            .or_else(|| {
+                current
+                    .view_once_message_v2
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            })
+            .or_else(|| {
+                current
+                    .view_once_message_v2_extension
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            });
+        match next {
+            Some(inner) => {
+                wrapped = true;
+                current = inner;
+            }
+            None => break,
+        }
+    }
+    (current, wrapped)
+}
+
+/// Returns the inner media when `msg` is a view-once image, video, video note
+/// or audio. A view-once wrapper is enough on its own: clients such as
+/// `viewOnceMessageV2Extension` may omit the inline `view_once` flag, while a
+/// bare media message still needs the flag to qualify.
+fn view_once_media(msg: &wa::Message) -> Option<&wa::Message> {
+    let (base, wrapped) = unwrap_view_once(msg);
+    let inline = base
+        .image_message
+        .as_option()
+        .and_then(|m| m.view_once)
+        .or_else(|| base.video_message.as_option().and_then(|m| m.view_once))
+        .or_else(|| base.audio_message.as_option().and_then(|m| m.view_once))
+        .or_else(|| base.ptv_message.as_option().and_then(|m| m.view_once));
+    if !wrapped && inline != Some(true) {
+        return None;
+    }
+
+    let is_media = base.image_message.is_set()
+        || base.video_message.is_set()
+        || base.audio_message.is_set()
+        || base.ptv_message.is_set();
+    is_media.then_some(base)
+}
+
 /// !rvo — reveal a quoted view-once media by downloading it with its original
 /// CDN metadata and re-uploading it under a fresh key we own.
 ///
 /// Stealth by design: this never replies in the source chat, whether it
 /// succeeds or fails. The result goes to the private target, and errors are
 /// only logged.
-async fn handle_rvo(ctx: &MessageContext, target: Option<Jid>) -> Result<()> {
-    let quoted = ctx
+async fn handle_rvo(
+    ctx: &MessageContext,
+    target: Option<Jid>,
+    cache: &Arc<Mutex<MessageCache>>,
+) -> Result<()> {
+    let context = ctx
         .message
+        .get_base_message()
         .extended_text_message
         .as_option()
-        .and_then(|e| e.context_info.as_option())
-        .and_then(|c| c.quoted_message.as_option());
+        .and_then(|e| e.context_info.as_option());
 
-    let Some(q) = quoted else {
+    let Some(context) = context else {
         anyhow::bail!("tidak ada pesan yang direply");
     };
 
-    // Unwrap view-once wrappers (V2, V2Extension, legacy) and ephemeral.
-    let mut inner = q;
-    for _ in 0..4 {
-        let next = inner
-            .view_once_message_v2
-            .as_option()
-            .and_then(|w| w.message.as_option())
-            .or_else(|| {
-                inner
-                    .view_once_message
-                    .as_option()
-                    .and_then(|w| w.message.as_option())
-            })
-            .or_else(|| {
-                inner
-                    .view_once_message_v2_extension
-                    .as_option()
-                    .and_then(|w| w.message.as_option())
-            })
-            .or_else(|| {
-                inner
-                    .ephemeral_message
-                    .as_option()
-                    .and_then(|w| w.message.as_option())
-            });
-        match next {
-            Some(n) => inner = n,
-            None => break,
-        }
-    }
+    let stanza_id = context.stanza_id.as_deref().filter(|id| !id.is_empty());
+    let quoted = context.quoted_message.as_option();
 
-    let view_once = inner
-        .image_message
-        .as_option()
-        .filter(|m| m.view_once == Some(true))
-        .map(|m| {
-            (
-                "image",
-                m.mimetype.as_deref(),
-                m.file_sha256.as_deref(),
-                m.file_enc_sha256.as_deref(),
-                m.file_length,
-                m.media_key.as_deref(),
-                m.direct_path.as_deref(),
-                m.url.as_deref(),
-            )
-        })
-        .or_else(|| {
-            inner
-                .video_message
-                .as_option()
-                .filter(|m| m.view_once == Some(true))
-                .map(|m| {
-                    (
-                        "video",
-                        m.mimetype.as_deref(),
-                        m.file_sha256.as_deref(),
-                        m.file_enc_sha256.as_deref(),
-                        m.file_length,
-                        m.media_key.as_deref(),
-                        m.direct_path.as_deref(),
-                        m.url.as_deref(),
-                    )
-                })
-        })
-        .or_else(|| {
-            inner
-                .audio_message
-                .as_option()
-                .filter(|m| m.view_once == Some(true))
-                .map(|m| {
-                    (
-                        "audio",
-                        m.mimetype.as_deref(),
-                        m.file_sha256.as_deref(),
-                        m.file_enc_sha256.as_deref(),
-                        m.file_length,
-                        m.media_key.as_deref(),
-                        m.direct_path.as_deref(),
-                        m.url.as_deref(),
-                    )
-                })
-        });
+    // Prefer the copy cached when the original arrived: the quoting client
+    // may strip view-once metadata from the quoted copy, while the cached
+    // original still carries the media key and CDN path. The cache is only a
+    // fallback, never a reason to reveal a regular (non view-once) message.
+    let cached = match stanza_id {
+        Some(id) => cache.lock().await.peek(id).map(|cached| cached.message),
+        None => None,
+    };
+    let cache_used = cached
+        .as_deref()
+        .is_some_and(|msg| view_once_media(msg).is_some());
 
-    let Some((kind, mime, sha, enc_sha, len, key, direct, url)) = view_once else {
+    let source = match cached {
+        Some(msg) if cache_used => msg,
+        _ => match quoted {
+            Some(q) => Arc::new(q.clone()),
+            None => anyhow::bail!("tidak ada pesan yang direply"),
+        },
+    };
+
+    let Some(base) = view_once_media(source.as_ref()) else {
+        warn!(
+            "RVO: quote bukan media view once (stanza_id={:?}, quoted={}, cache={})",
+            stanza_id,
+            quoted.is_some(),
+            cache_used
+        );
         anyhow::bail!("pesan yang direply bukan media view once yang didukung");
     };
-    let (Some(sha), Some(enc_sha), Some(len), Some(key)) = (sha, enc_sha, len, key) else {
+
+    let Some(media) = extract_media_info(base) else {
+        warn!(
+            "RVO: metadata media tidak lengkap (stanza_id={:?}, cache={})",
+            stanza_id, cache_used
+        );
         anyhow::bail!("metadata media tidak lengkap");
     };
-    if key.len() != 32 || sha.len() != 32 || enc_sha.len() != 32 {
-        anyhow::bail!("kunci media tidak valid");
+    if !matches!(media.kind, "image" | "video" | "audio") {
+        anyhow::bail!("jenis media view once tidak didukung: {}", media.kind);
     }
 
-    let path = direct
-        .or(url)
-        .ok_or_else(|| anyhow::anyhow!("tidak ada directPath/url pada media"))?;
-
-    let media_type = match kind {
-        "image" => MediaType::Image,
-        "video" => MediaType::Video,
-        _ => MediaType::Audio,
-    };
-    let params = DownloadParams::encrypted(path, key, sha, enc_sha, len, media_type)?;
+    let params = DownloadParams::encrypted(
+        &media.path,
+        &media.key,
+        &media.sha,
+        &media.enc_sha,
+        media.length,
+        media.media_type,
+    )?;
 
     let bytes = ctx
         .client
@@ -3038,20 +3084,14 @@ async fn handle_rvo(ctx: &MessageContext, target: Option<Jid>) -> Result<()> {
 
     let uploaded = ctx
         .client
-        .upload(bytes, media_type, UploadOptions::default())
+        .upload(bytes, media.media_type, UploadOptions::default())
         .await?;
 
-    let mime = mime.unwrap_or(match kind {
-        "image" => "image/jpeg",
-        "video" => "video/mp4",
-        _ => "audio/mp4",
-    });
-
     let mut out = wa::Message::default();
-    match kind {
+    match media.kind {
         "image" => {
             let mut m = wa::message::ImageMessage::default();
-            m.mimetype = Some(mime.to_string());
+            m.mimetype = Some(media.mime.clone());
             m.file_length = Some(uploaded.file_length);
             m.file_sha256 = Some(uploaded.file_sha256.to_vec());
             m.file_enc_sha256 = Some(uploaded.file_enc_sha256.to_vec());
@@ -3063,7 +3103,7 @@ async fn handle_rvo(ctx: &MessageContext, target: Option<Jid>) -> Result<()> {
         }
         "video" => {
             let mut m = wa::message::VideoMessage::default();
-            m.mimetype = Some(mime.to_string());
+            m.mimetype = Some(media.mime.clone());
             m.file_length = Some(uploaded.file_length);
             m.file_sha256 = Some(uploaded.file_sha256.to_vec());
             m.file_enc_sha256 = Some(uploaded.file_enc_sha256.to_vec());
@@ -3075,7 +3115,7 @@ async fn handle_rvo(ctx: &MessageContext, target: Option<Jid>) -> Result<()> {
         }
         _ => {
             let mut m = wa::message::AudioMessage::default();
-            m.mimetype = Some(mime.to_string());
+            m.mimetype = Some(media.mime.clone());
             m.file_length = Some(uploaded.file_length);
             m.file_sha256 = Some(uploaded.file_sha256.to_vec());
             m.file_enc_sha256 = Some(uploaded.file_enc_sha256.to_vec());
@@ -3376,6 +3416,67 @@ mod tests {
         let mut msg = wa::Message::default();
         msg.image_message = MessageField::some(image);
         msg
+    }
+
+    /// 0 = legacy, 1 = V2, 2 = V2 extension.
+    fn wrapped_view_once(inner: wa::Message, kind: u8) -> wa::Message {
+        let mut wrapper = wa::message::FutureProofMessage::default();
+        wrapper.message = MessageField::some(inner);
+        let mut outer = wa::Message::default();
+        match kind {
+            0 => outer.view_once_message = MessageField::some(wrapper),
+            1 => outer.view_once_message_v2 = MessageField::some(wrapper),
+            _ => outer.view_once_message_v2_extension = MessageField::some(wrapper),
+        }
+        outer
+    }
+
+    #[test]
+    fn view_once_media_accepts_every_wrapper_without_inner_flag() {
+        // WhatsApp clients often omit `view_once` on the inner media; the
+        // wrapper itself is the source of truth.
+        assert!(view_once_media(&image_message()).is_none());
+
+        for kind in 1..=3 {
+            let wrapped = wrapped_view_once(image_message(), kind);
+            assert!(
+                view_once_media(&wrapped).is_some(),
+                "wrapper kind {kind} must be recognized as view once"
+            );
+        }
+    }
+
+    #[test]
+    fn view_once_media_unwraps_ephemeral_and_keeps_plain_media_rejected() {
+        let mut ephemeral = wa::message::FutureProofMessage::default();
+        ephemeral.message = MessageField::some(wrapped_view_once(image_message(), 2));
+        let mut outer = wa::Message::default();
+        outer.ephemeral_message = MessageField::some(ephemeral);
+        assert!(view_once_media(&outer).is_some());
+
+        let mut image = image_message();
+        image.image_message.as_option_mut().unwrap().view_once = Some(false);
+        assert!(view_once_media(&image).is_none());
+    }
+
+    #[test]
+    fn view_once_media_accepts_inline_flag_without_wrapper() {
+        let mut image = image_message();
+        image.image_message.as_option_mut().unwrap().view_once = Some(true);
+        assert!(view_once_media(&image).is_some());
+    }
+
+    #[test]
+    fn cache_peek_leaves_the_entry_for_anti_delete() {
+        let mut cache = MessageCache::new(10, None);
+        cache.insert(cached("a", "a"));
+        assert!(cache.peek("a").is_some());
+        assert!(cache.peek("a").is_some(), "peek must not remove the entry");
+        assert!(
+            cache.get("a").is_some(),
+            "revoke handling must still get it"
+        );
+        assert!(cache.peek("a").is_none());
     }
 
     #[test]

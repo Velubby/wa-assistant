@@ -36,7 +36,9 @@ Bot anti-delete WhatsApp yang berjalan sebagai binary mandiri.
   `COMMAND_REPLY_TTL_SECS`.
 - `!cache` shows cache size, TTL, and RAM (owner-only, like `!antidelete`).
 - `!rvo` sends revealed view-once media to the private chat, not the group. It
-  never replies in the source chat, whether it succeeds or fails.
+  never replies in the source chat, whether it succeeds or fails. The quoted
+  stanza is resolved from the cache first, so a quote with stripped metadata
+  still works when the bot received the original.
 - Commands older than `COMMAND_MAX_AGE_SECS` (default 300) are ignored, so
   the offline backlog replayed on reconnect cannot trigger stale commands.
   Anti-delete still processes offline messages.

@@ -213,6 +213,9 @@ Notifikasi anti-delete dari backlog juga dibatasi supaya tidak membanjiri chat:
 - Harus **reply** pesan view once (bukan kirim biasa).
 - Mendukung wrapper `viewOnceMessageV2`, `viewOnceMessageV2Extension`, legacy
   `viewOnceMessage`, dan `ephemeralMessage`, untuk image/video/audio.
+- Kalau salinan quote tidak membawa flag `viewOnce` atau metadata lengkap, bot
+  memakai salinan asli dari cache berdasarkan `stanza_id`. Pesan asli harus
+  masih ada di cache (belum terkena TTL/eviction).
 - Media diunduh pakai kunci asli lalu di-upload ulang dengan kunci bot —
   jadi butuh bandwidth dan sedikit RAM (proses, bukan disimpan).
 - Hasil media dikirim ke `TARGET_JID` (atau chat sendiri kalau belum diset),
