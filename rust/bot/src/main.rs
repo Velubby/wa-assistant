@@ -232,6 +232,281 @@ fn rss_mb() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Cached sysinfo handle. CPU usage is a delta between two refreshes, so the
+/// handle is created once and reused instead of being rebuilt per command.
+struct SystemMonitor {
+    sys: sysinfo::System,
+    cpu_usage: f32,
+    last_cpu_refresh: Option<Instant>,
+}
+
+static SYSTEM_MONITOR: std::sync::OnceLock<std::sync::Mutex<SystemMonitor>> =
+    std::sync::OnceLock::new();
+
+fn system_monitor() -> &'static std::sync::Mutex<SystemMonitor> {
+    SYSTEM_MONITOR.get_or_init(|| {
+        let sys = sysinfo::System::new_with_specifics(
+            sysinfo::RefreshKind::nothing()
+                .with_memory(sysinfo::MemoryRefreshKind::everything())
+                .with_cpu(sysinfo::CpuRefreshKind::everything()),
+        );
+        std::sync::Mutex::new(SystemMonitor {
+            sys,
+            cpu_usage: 0.0,
+            last_cpu_refresh: None,
+        })
+    })
+}
+
+/// Warms up the CPU baseline so the first `!ping`/`!stats` has a real delta.
+fn prime_system_monitor() {
+    system_snapshot();
+}
+
+/// Host/container resources shown by `!ping` and `!stats`.
+struct SystemSnapshot {
+    cpu_usage: f32,
+    cpu_cores: usize,
+    cpu_brand: String,
+    cpu_quota: Option<f64>,
+    load: Option<(f64, f64, f64)>,
+    mem_used: u64,
+    mem_total: u64,
+    hostname: String,
+    server_uptime_secs: u64,
+}
+
+fn system_snapshot() -> SystemSnapshot {
+    let monitor = system_monitor();
+    let mut monitor = monitor
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    // sysinfo refuses to update CPU usage more often than this interval.
+    if monitor
+        .last_cpu_refresh
+        .is_none_or(|at| at.elapsed() >= sysinfo::MINIMUM_CPU_UPDATE_INTERVAL)
+    {
+        monitor.sys.refresh_cpu_usage();
+        monitor.cpu_usage = monitor.sys.global_cpu_usage();
+        monitor.last_cpu_refresh = Some(Instant::now());
+    }
+    monitor.sys.refresh_memory();
+
+    let cores = monitor.sys.cpus().len().max(1);
+    let brand = monitor
+        .sys
+        .cpus()
+        .first()
+        .map(|cpu| cpu.brand().trim().to_string())
+        .filter(|brand| !brand.is_empty())
+        .unwrap_or_else(|| "Unknown CPU".to_string());
+
+    // Render caps CPU through a cgroup quota (Free = 0.1 core). Report usage
+    // relative to that quota instead of the host's whole core count.
+    let quota = cpu_quota_cores();
+    let usage = match quota {
+        Some(quota) if quota > 0.0 && quota < cores as f64 => {
+            (monitor.cpu_usage as f64 * cores as f64 / quota).min(100.0) as f32
+        }
+        _ => monitor.cpu_usage,
+    };
+
+    // Prefer the cgroup limit: Render Free shows 512 MB even though
+    // /proc/meminfo exposes the host's full RAM.
+    let (mem_used, mem_total) = match monitor.sys.cgroup_limits() {
+        Some(limits) if limits.total_memory > 0 => (
+            limits.total_memory.saturating_sub(limits.free_memory),
+            limits.total_memory,
+        ),
+        _ => (monitor.sys.used_memory(), monitor.sys.total_memory()),
+    };
+
+    #[cfg(unix)]
+    let load = {
+        let load = sysinfo::System::load_average();
+        Some((load.one, load.five, load.fifteen))
+    };
+    #[cfg(not(unix))]
+    let load = None;
+
+    SystemSnapshot {
+        cpu_usage: usage,
+        cpu_cores: cores,
+        cpu_brand: brand,
+        cpu_quota: quota,
+        load,
+        mem_used,
+        mem_total,
+        hostname: sysinfo::System::host_name().unwrap_or_else(|| "unknown".to_string()),
+        server_uptime_secs: sysinfo::System::uptime(),
+    }
+}
+
+/// CPU quota in cores for the current cgroup, when the runtime sets one.
+#[cfg(target_os = "linux")]
+fn cpu_quota_cores() -> Option<f64> {
+    fn read(path: &str) -> Option<String> {
+        std::fs::read_to_string(path).ok()
+    }
+
+    // cgroup v2: "max 100000" (no limit) or "<quota> <period>".
+    if let Some(raw) = read("/sys/fs/cgroup/cpu.max") {
+        let mut parts = raw.split_whitespace();
+        let quota = parts.next()?;
+        let period = parts.next()?.parse::<f64>().ok()?;
+        if quota != "max" && period > 0.0 {
+            if let Ok(quota) = quota.parse::<f64>() {
+                if quota > 0.0 {
+                    return Some(quota / period);
+                }
+            }
+        }
+    }
+
+    // cgroup v1 fallback.
+    let quota = read("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")?
+        .trim()
+        .parse::<f64>()
+        .ok()?;
+    let period = read("/sys/fs/cgroup/cpu/cpu.cfs_period_us")?
+        .trim()
+        .parse::<f64>()
+        .ok()?;
+    (quota > 0.0 && period > 0.0).then_some(quota / period)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cpu_quota_cores() -> Option<f64> {
+    None
+}
+
+fn format_mem(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    let mb = bytes as f64 / MB;
+    if mb >= 1024.0 {
+        format!("{:.2} GB", mb / 1024.0)
+    } else {
+        format!("{:.1} MB", mb)
+    }
+}
+
+fn format_cores(cores: f64) -> String {
+    let rounded = (cores * 100.0).round() / 100.0;
+    if (rounded - rounded.round()).abs() < f64::EPSILON {
+        format!("{rounded:.0}")
+    } else {
+        format!("{rounded:.2}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
+fn usage_bar(percent: f32) -> String {
+    const WIDTH: usize = 10;
+    let filled = ((percent.clamp(0.0, 100.0) / 100.0) * WIDTH as f32).round() as usize;
+    let mut bar = String::with_capacity(WIDTH);
+    for index in 0..WIDTH {
+        bar.push(if index < filled { '█' } else { '░' });
+    }
+    bar
+}
+
+fn format_datetime_id(now: chrono::DateTime<chrono::Utc>) -> String {
+    use chrono::Datelike;
+
+    const DAYS: [&str; 7] = [
+        "Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu",
+    ];
+    const MONTHS: [&str; 12] = [
+        "Januari",
+        "Februari",
+        "Maret",
+        "April",
+        "Mei",
+        "Juni",
+        "Juli",
+        "Agustus",
+        "September",
+        "Oktober",
+        "November",
+        "Desember",
+    ];
+
+    let local = now.with_timezone(&chrono_tz::Asia::Jakarta);
+    format!(
+        "{}, {:02} {} {} pukul {}",
+        DAYS[local.weekday().num_days_from_monday() as usize],
+        local.day(),
+        MONTHS[local.month0() as usize],
+        local.year(),
+        local.format("%H.%M.%S")
+    )
+}
+
+/// Age of the incoming message: phone -> WhatsApp -> bot.
+fn message_latency_ms(info: &MessageInfo) -> i64 {
+    chrono::Utc::now()
+        .signed_duration_since(info.timestamp)
+        .num_milliseconds()
+        .max(0)
+}
+
+fn system_report(title: &str, started: &Instant, latency_ms: i64) -> String {
+    let snapshot = system_snapshot();
+    let mut report = format!(
+        "{title}\n━━━━━━━━━━━━━━━\n📡 Latency: {} ms\n🕐 Waktu: {}\n\n🤖 *BOT INFO*\n├ Uptime Bot: {}\n├ Versi: v{}\n└ Platform: {} ({})\n",
+        latency_ms,
+        format_datetime_id(chrono::Utc::now()),
+        format_uptime(started.elapsed().as_secs()),
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    );
+
+    let cpu_limit = match snapshot.cpu_quota {
+        Some(quota) if quota > 0.0 && quota < snapshot.cpu_cores as f64 => {
+            format!(", limit {} vCPU", format_cores(quota))
+        }
+        _ => String::new(),
+    };
+    report.push_str(&format!(
+        "\n🖥️ *SERVER INFO*\n├ Hostname: {}\n├ Uptime Server: {}\n└ CPU: {} ({} core{})\n",
+        snapshot.hostname,
+        format_uptime(snapshot.server_uptime_secs),
+        snapshot.cpu_brand,
+        snapshot.cpu_cores,
+        cpu_limit,
+    ));
+
+    let ram_pct = if snapshot.mem_total > 0 {
+        snapshot.mem_used as f64 / snapshot.mem_total as f64 * 100.0
+    } else {
+        0.0
+    };
+    report.push_str(&format!(
+        "\n📊 *RESOURCE USAGE*\n├ CPU Usage: {:.1}% [{}]\n",
+        snapshot.cpu_usage,
+        usage_bar(snapshot.cpu_usage),
+    ));
+    if let Some((one, five, fifteen)) = snapshot.load {
+        report.push_str(&format!(
+            "├ Load Avg: {one:.2} | {five:.2} | {fifteen:.2}\n"
+        ));
+    }
+    report.push_str(&format!(
+        "├ RAM: {} / {} ({:.1}%)\n│  [{}]\n└ RAM Bot: {:.1} MB\n\n✅ Status: Online",
+        format_mem(snapshot.mem_used),
+        format_mem(snapshot.mem_total),
+        ram_pct,
+        usage_bar(ram_pct as f32),
+        rss_mb(),
+    ));
+
+    report
+}
+
 impl MessageCache {
     fn new(max_size: usize, ttl: Option<Duration>) -> Self {
         Self {
@@ -427,6 +702,10 @@ async fn main() -> Result<()> {
         .init();
 
     info!("Starting WhatsApp anti-delete bot");
+
+    // CPU usage is sampled as a delta; prime it now so the first !ping/!stats
+    // already reports the average since startup instead of an empty window.
+    prime_system_monitor();
 
     // No hardcoded recipient. When TARGET_JID is unset, notifications go to this
     // bot's own account ("message yourself") instead of leaking to a stranger.
@@ -993,7 +1272,6 @@ async fn main() -> Result<()> {
                 return;
             }
 
-            let request_at = Instant::now();
             let body = extract_message_text(ctx.message.as_ref());
             let trimmed = body.trim();
             if !trimmed.starts_with('!') {
@@ -1051,10 +1329,10 @@ async fn main() -> Result<()> {
             }
 
             if command.eq_ignore_ascii_case("!ping") {
-                let ms = request_at.elapsed().as_millis();
+                let latency = message_latency_ms(&ctx.info);
                 reply_temporary(
                     &ctx,
-                    format!("🏓 *Pong!*\n⚡ Respon: {} ms", ms),
+                    system_report("🏓 *Pong!*", &started, latency),
                     command_reply_ttl_secs,
                 )
                 .await;
@@ -1062,16 +1340,10 @@ async fn main() -> Result<()> {
             }
 
             if command.eq_ignore_ascii_case("!stats") {
-                let up = started.elapsed().as_secs();
-                let ms = request_at.elapsed().as_millis();
+                let latency = message_latency_ms(&ctx.info);
                 reply_temporary(
                     &ctx,
-                    format!(
-                        "📊 *Statistik Bot*\n━━━━━━━━━━━━━━━\n⏱️ Uptime: {}\n💾 RAM: {:.1} MB\n📡 Ping: {} ms",
-                        format_uptime(up),
-                        rss_mb(),
-                        ms
-                    ),
+                    system_report("📊 *Statistik Bot*", &started, latency),
                     command_reply_ttl_secs,
                 )
                 .await;
@@ -1438,8 +1710,8 @@ fn help_text() -> String {
     [
         "🤖 *Bantuan wa-bot*",
         "━━━━━━━━━━━━━━━",
-        "🏓 *!ping* — cek respon bot",
-        "📊 *!stats* — uptime, RAM, ping",
+        "🏓 *!ping* — latency & resource bot",
+        "📊 *!stats* — uptime, CPU, RAM, latency",
         "🩺 *!health* — status & counter",
         "ℹ️ *!version* — versi bot",
         "",
@@ -2876,6 +3148,36 @@ mod tests {
         assert_eq!(format_uptime(61), "1m 1s");
         assert_eq!(format_uptime(3_661), "1h 1m 1s");
         assert_eq!(format_uptime(90_061), "1d 1h 1m");
+    }
+
+    #[test]
+    fn resource_bars_clamp_and_scale() {
+        assert_eq!(usage_bar(0.0), "░░░░░░░░░░");
+        assert_eq!(usage_bar(50.0), "█████░░░░░");
+        assert_eq!(usage_bar(100.0), "██████████");
+        assert_eq!(usage_bar(150.0), "██████████");
+    }
+
+    #[test]
+    fn memory_is_formatted_with_units() {
+        assert_eq!(format_mem(512 * 1024 * 1024), "512.0 MB");
+        assert_eq!(format_mem(2 * 1024 * 1024 * 1024), "2.00 GB");
+    }
+
+    #[test]
+    fn core_quotas_are_compact() {
+        assert_eq!(format_cores(0.1), "0.1");
+        assert_eq!(format_cores(0.5), "0.5");
+        assert_eq!(format_cores(2.0), "2");
+    }
+
+    #[test]
+    fn report_time_uses_indonesian_names() {
+        let new_year = chrono::DateTime::from_timestamp(0, 0).expect("valid timestamp");
+        assert_eq!(
+            format_datetime_id(new_year),
+            "Kamis, 01 Januari 1970 pukul 07.00.00"
+        );
     }
 
     #[test]

@@ -15,8 +15,8 @@ Bot ini **hanya** berisi fitur anti-delete. Semua command lama dari bot Node
 | Anti-delete **status WhatsApp** (`status@broadcast`) | ✅ |
 | Nama grup asli di notifikasi | ✅ |
 | `!antidelete on` / `off` | ✅ |
-| `!stats` — uptime, RAM, dan ping | ✅ |
-| `!ping` — balas Pong + latency | ✅ |
+| `!stats` — uptime, CPU, RAM (cgroup-aware), dan latency | ✅ |
+| `!ping` — Pong + latency, CPU, RAM, dan info server | ✅ |
 | `!help` — daftar command | ✅ |
 | `!health` — ringkasan status & counter | ✅ |
 | `!version` — versi bot | ✅ |
@@ -114,8 +114,8 @@ Bot memproses command berikut (tidak peka huruf besar/kecil):
 
 | Perintah | Efek |
 |---|---|
-| `!stats` | Balas uptime, RAM, dan ping |
-| `!ping` | Balas `Pong!` + latency |
+| `!stats` | Balas uptime, CPU, RAM, dan latency |
+| `!ping` | Balas `Pong!` + latency, CPU, RAM, dan info server |
 | `!help` | Daftar command yang tersedia |
 | `!health` | Ringkasan status, cache, dan counter |
 | `!version` | Versi bot |
@@ -139,11 +139,28 @@ Contoh:
                      Ubah: !antidelete on | !antidelete off
 !antidelete off    → 🛡️ Anti-delete: ⛔ Nonaktif
 !stats             → 📊 Statistik Bot
-                     ⏱️ Uptime: 1m 23s
-                     💾 RAM: 32.3 MB
-                     📡 Ping: 1 ms
-!ping              → 🏓 Pong!
-                     ⚡ Respon: 1 ms
+                     📡 Latency: 419 ms
+                     🕐 Waktu: Jumat, 05 Desember 2026 pukul 15.04.12
+
+                     🤖 BOT INFO
+                     ├ Uptime Bot: 1m 23s
+                     ├ Versi: v1.0.0
+                     └ Platform: linux (x86_64)
+
+                     🖥️ SERVER INFO
+                     ├ Hostname: srv-xxxx
+                     ├ Uptime Server: 3d 4h 5m
+                     └ CPU: Intel Xeon (8 core, limit 0.1 vCPU)
+
+                     📊 RESOURCE USAGE
+                     ├ CPU Usage: 8.5% [█░░░░░░░░░]
+                     ├ Load Avg: 0.12 | 0.08 | 0.05
+                     ├ RAM: 210.4 MB / 512.0 MB (41.1%)
+                     │  [████░░░░░░]
+                     └ RAM Bot: 98.7 MB
+
+                     ✅ Status: Online
+!ping              → 🏓 Pong! (format laporan sama dengan !stats)
 ```
 
 ### Keamanan command
