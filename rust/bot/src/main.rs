@@ -28,6 +28,7 @@ use whatsapp_rust::prelude::*;
 use whatsapp_rust::send::RevokeType;
 use whatsapp_rust::types::events::UnavailableType;
 use whatsapp_rust::upload::UploadOptions;
+use whatsapp_rust::version::{WA_WEB_VERSION, WA_WEB_VERSION_STR};
 use whatsapp_rust::wacore::download::MediaType;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::wacore_binary::JidExt;
@@ -725,14 +726,26 @@ fn print_qr(data: &str) {
                 .quiet_zone(true)
                 .build();
             println!(
-                "\n=== Scan di WhatsApp > Perangkat Tertaut > Tautkan Perangkat ===\n\n{}\n\n(QR berlaku ~20 detik; kalau kedaluwarsa, QR baru dicetak otomatis.)\n",
+                "\n=== Scan in WhatsApp > Linked devices > Link a device ===\n\n{}\n\n(QR is valid for ~20 seconds; a new one is printed automatically.)\n",
                 art
             );
         }
         Err(e) => {
-            println!("Gagal membuat QR ({e}). Payload mentah:\n{data}\n");
+            println!("Failed to render QR ({e}). Raw payload:\n{data}\n");
         }
     }
+}
+
+/// Parses `WA_VERSION` as a `major.minor.revision` triple.
+fn parse_wa_version(raw: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = raw.trim().split('.');
+    let primary = parts.next()?.parse().ok()?;
+    let secondary = parts.next()?.parse().ok()?;
+    let tertiary = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((primary, secondary, tertiary))
 }
 
 #[tokio::main]
@@ -753,12 +766,17 @@ async fn main() -> Result<()> {
         Ok(v) if !v.trim().is_empty() => Some(
             v.trim()
                 .parse::<Jid>()
-                .map_err(|e| anyhow::anyhow!("TARGET_JID tidak valid ({v}): {e}"))?,
+                .map_err(|e| anyhow::anyhow!("Invalid TARGET_JID ({v}): {e}"))?,
         ),
         _ => None,
     };
 
-    let pair_phone = std::env::var("PAIR_PHONE").ok();
+    // Accept "+62 812-3456-7890" style input: `pair_with_code` builds the JID
+    // from this value verbatim, so only digits may remain.
+    let pair_phone = std::env::var("PAIR_PHONE")
+        .ok()
+        .map(|v| v.chars().filter(char::is_ascii_digit).collect::<String>())
+        .filter(|v| !v.is_empty());
     // Since November 2026 WhatsApp withholds view-once media from web-class
     // companions; phone-class companions still receive it. Pairing as Android
     // is the only way `!rvo` can recover view-once messages sent by others.
@@ -770,10 +788,37 @@ async fn main() -> Result<()> {
     let android_companion = companion_platform != "web";
     if !matches!(companion_platform.as_str(), "android" | "web") {
         warn!(
-            "COMPANION_PLATFORM={:?} tidak dikenal; memakai android",
+            "Unknown COMPANION_PLATFORM={:?}; using android",
             companion_platform
         );
     }
+
+    // The library normally fetches the current WhatsApp Web version from
+    // web.whatsapp.com/sw.js. Cloud IPs (Render included) frequently get HTTP
+    // 429 there, which aborts the connect before a pairing code can be issued.
+    // Pin the version compiled into the library; WA_VERSION can override it.
+    let wa_version = match std::env::var("WA_VERSION") {
+        Ok(raw) if !raw.trim().is_empty() => match parse_wa_version(&raw) {
+            Some(version) => {
+                info!(
+                    "WhatsApp version: {}.{}.{} (WA_VERSION)",
+                    version.0, version.1, version.2
+                );
+                version
+            }
+            None => {
+                warn!(
+                    "Invalid WA_VERSION={:?}; using built-in {}",
+                    raw, WA_WEB_VERSION_STR
+                );
+                WA_WEB_VERSION
+            }
+        },
+        _ => {
+            info!("WhatsApp version: {} (built-in)", WA_WEB_VERSION_STR);
+            WA_WEB_VERSION
+        }
+    };
     let port: u16 = std::env::var("PORT")
         .unwrap_or_else(|_| "8080".to_string())
         .parse()?;
@@ -789,11 +834,9 @@ async fn main() -> Result<()> {
     let session_store = PostgresStore::connect(database_url.as_deref()).await?;
     if session_store.is_persistent() {
         info!(
-            "Sesi diskless: RAM + snapshot Postgres/Neon tiap {} detik",
+            "Storage: Postgres/Neon (snapshot every {}s)",
             db_flush_interval_secs
         );
-    } else {
-        warn!("Sesi hanya di RAM: DATABASE_URL belum diset, login hilang saat restart");
     }
 
     // Cache shape is configurable. `CACHE_MAX=0` disables the cap entirely and
@@ -809,10 +852,6 @@ async fn main() -> Result<()> {
         .unwrap_or(7);
     let cache_ttl =
         (cache_ttl_days > 0).then(|| Duration::from_secs(cache_ttl_days * 24 * 60 * 60));
-    info!(
-        "Cache: max {} pesan (0 = tanpa batas), TTL {} hari (0 = tanpa kedaluwarsa), in-memory",
-        cache_max, cache_ttl_days
-    );
 
     // WhatsApp menahan pesan selama device offline lalu mengirimnya saat
     // reconnect (offline sync). Command dari backlog itu tidak boleh dijalankan
@@ -821,10 +860,6 @@ async fn main() -> Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(300);
-    info!(
-        "Command backlog guard: abaikan command lebih tua dari {} detik",
-        command_max_age_secs
-    );
 
     // Public commands are rate-limited per sender+chat. 0 disables the limit.
     let command_cooldown_secs: u64 = std::env::var("COMMAND_COOLDOWN_SECS")
@@ -836,10 +871,6 @@ async fn main() -> Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(30);
-    info!(
-        "Command UX: cooldown {} detik (0 = nonaktif), balasan dihapus setelah {} detik (0 = tetap)",
-        command_cooldown_secs, command_reply_ttl_secs
-    );
 
     // Command access: !ping, !stats, !help, !health and !version are public.
     // Empty OWNER_JID keeps !antidelete, !rvo and !cache open to everyone
@@ -851,20 +882,20 @@ async fn main() -> Result<()> {
             .map(|raw| {
                 raw.trim()
                     .parse::<Jid>()
-                    .map_err(|e| anyhow::anyhow!("OWNER_JID tidak valid ({}): {e}", raw.trim()))
+                    .map_err(|e| anyhow::anyhow!("invalid OWNER_JID ({}): {e}", raw.trim()))
             })
             .collect::<Result<Vec<_>>>()?,
         _ => Vec::new(),
     };
     if owner_jids.is_empty() {
-        warn!("OWNER_JID belum diset: !antidelete, !rvo dan !cache terbuka untuk semua orang");
+        warn!("OWNER_JID empty: owner commands are open to everyone");
     } else {
         let list = owner_jids
             .iter()
             .map(|j| j.to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        info!("!antidelete, !rvo dan !cache hanya untuk owner: {}", list);
+        info!("Owner commands: {}", list);
     }
 
     // Backlog anti-delete flood guard. Revokes from the offline drain older
@@ -878,10 +909,6 @@ async fn main() -> Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(30);
-    info!(
-        "Backlog guard: max {} notifikasi, umur maks {} jam (0 = tanpa batas)",
-        backlog_max_notifications, backlog_max_age_hours
-    );
 
     let stats = Arc::new(Mutex::new(Stats::default()));
     let discord = match load_discord_config()? {
@@ -892,15 +919,13 @@ async fn main() -> Result<()> {
             let worker_stats = stats.clone();
             tokio::spawn(discord_worker(rx, worker_config, worker_stats));
             info!(
-                "Discord archive aktif: media ke Discord, WhatsApp hanya teks; max {} MB, status {}, fallback forward {}",
-                config.max_file_bytes / (1024 * 1024),
-                if config.include_status { "ikut" } else { "tidak" },
-                if config.fallback_forward { "aktif" } else { "nonaktif" }
+                "Discord archive: on (max {} MB)",
+                config.max_file_bytes / (1024 * 1024)
             );
             Some(DiscordArchive { config, tx })
         }
         None => {
-            info!("Discord archive nonaktif (DISCORD_WEBHOOK_URL belum diset)");
+            info!("Discord: disabled");
             None
         }
     };
@@ -925,10 +950,10 @@ async fn main() -> Result<()> {
         .with_state(health_state);
 
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port)).await?;
-    info!("Health check server listening on 0.0.0.0:{}", port);
+    info!("Health server: 0.0.0.0:{}", port);
     tokio::spawn(async move {
         if let Err(e) = serve(listener, health_router).await {
-            error!("Health server error: {}", e);
+            error!("Health server failed: {}", e);
         }
     });
 
@@ -945,14 +970,14 @@ async fn main() -> Result<()> {
                     _ = flusher.wait_for_save_hint() => true,
                 };
                 if let Err(e) = flusher.flush_now().await {
-                    warn!("Flush snapshot sesi gagal: {e}");
+                    warn!("Snapshot failed: {e}");
                     // Retry once after a minute: a suspended Neon compute often
                     // rejects the first connection while waking. If it still
                     // fails, wait for the normal interval so a down database is
                     // not hammered.
                     tokio::time::sleep(Duration::from_secs(60)).await;
                     if let Err(e) = flusher.flush_now().await {
-                        warn!("Retry flush snapshot sesi gagal: {e}");
+                        warn!("Snapshot retry failed: {e}");
                     }
                 }
                 if from_hint {
@@ -961,7 +986,7 @@ async fn main() -> Result<()> {
                     // immediate restart does not lose the new session.
                     tokio::time::sleep(Duration::from_secs(60)).await;
                     if let Err(e) = flusher.flush_now().await {
-                        warn!("Settle flush setelah pairing gagal: {e}");
+                        warn!("Post-pairing snapshot failed: {e}");
                     }
                 }
             }
@@ -970,18 +995,24 @@ async fn main() -> Result<()> {
 
     let mut builder = Bot::builder()
         .with_backend(session_store.clone())
+        .with_version(wa_version)
         .skip_history_sync();
 
     if let Some(phone) = pair_phone {
+        info!("Waiting for pairing code...");
         builder = builder
             .with_pair_code(PairCodeOptions {
                 phone_number: phone,
                 ..Default::default()
             })
-            .on_pair_code(|code, _timeout| async move {
-                println!("Pairing code: {}", code);
+            .on_pair_code(|code, timeout| async move {
+                println!("Pairing code: {} (valid for {}s)", code, timeout.as_secs());
+            })
+            .on_pair_code_error(|err, _client| async move {
+                warn!("Pairing code failed: {}", err.error);
             });
     } else {
+        info!("PAIR_PHONE empty or invalid; falling back to QR");
         builder = builder.on_qr_code(|code, _timeout| async move {
             print_qr(code.as_str());
         });
@@ -1015,10 +1046,7 @@ async fn main() -> Result<()> {
                 if cache.peek(&id).is_some() {
                     return;
                 }
-                info!(
-                    "View-once dari {} tidak tersedia untuk perangkat tertaut (id={})",
-                    info.source.sender, info.id
-                );
+                info!("View-once unavailable: {}", info.id);
                 cache.insert(CachedMessage {
                     id,
                     from: info.source.chat.clone(),
@@ -1096,7 +1124,7 @@ async fn main() -> Result<()> {
 
             cache.lock().await.insert(cached);
             stats.lock().await.captured += 1;
-            debug!("Cached {} message {}", msg_type, info.id);
+            debug!("Cache {}: {}", msg_type, info.id);
         }
     });
 
@@ -1197,7 +1225,7 @@ async fn main() -> Result<()> {
                             Some(jid) => jid,
                             None => {
                                 warn!(
-                                    "TARGET_JID belum diset dan nomor bot belum diketahui; notifikasi {} dilewati",
+                                    "No TARGET_JID and bot number unknown; skipping {}",
                                     revoked_id
                                 );
                                 continue;
@@ -1213,7 +1241,7 @@ async fn main() -> Result<()> {
                     if backlog_age > 0 && age_secs > backlog_age * 3600 {
                         stats.lock().await.backlog_skipped += 1;
                         debug!(
-                            "Anti-delete: lewati revoke lama {} ({} jam)",
+                            "Anti-delete: skipping old revoke {} ({}h)",
                             revoked_id,
                             age_secs / 3600
                         );
@@ -1226,7 +1254,7 @@ async fn main() -> Result<()> {
                     let dedup_key = format!("{}:{}", cached.from, revoked_id);
                     if !dedup.lock().await.mark(&dedup_key) {
                         stats.lock().await.duplicates_ignored += 1;
-                        debug!("Anti-delete: duplikat {} dilewati", revoked_id);
+                        debug!("Anti-delete: duplicate {} skipped", revoked_id);
                         continue;
                     }
 
@@ -1259,7 +1287,7 @@ async fn main() -> Result<()> {
                     }
 
                     info!(
-                        "Anti-delete: message {} revoked by {} -> kirim ke {}",
+                        "Anti-delete: {} from {} -> {}",
                         revoked_id, cached.sender_name, destination
                     );
 
@@ -1308,10 +1336,7 @@ async fn main() -> Result<()> {
                                 }
                                 Err(_) => {
                                     stats.lock().await.discord_queue_full += 1;
-                                    warn!(
-                                        "Discord queue penuh/tertutup; {} memakai fallback WhatsApp",
-                                        revoked_id
-                                    );
+                                    warn!("Discord queue full: {} to WhatsApp", revoked_id);
                                 }
                             }
                         }
@@ -1335,7 +1360,7 @@ async fn main() -> Result<()> {
                             }
                         }
                         Err(e) => {
-                            warn!("Gagal kirim notifikasi anti-delete {}: {e}", revoked_id);
+                            warn!("Anti-delete send failed {}: {e}", revoked_id);
                             stats.lock().await.send_failures += 1;
                         }
                     }
@@ -1393,7 +1418,7 @@ async fn main() -> Result<()> {
             if is_stale(ctx.info.timestamp, command_max_age, chrono::Utc::now()) {
                 stats.lock().await.commands_skipped += 1;
                 debug!(
-                    "Abaikan command lama {} (offline={}, id={})",
+                    "Skipping stale command {} (offline={}, id={})",
                     command, ctx.info.is_offline, ctx.info.id
                 );
                 return;
@@ -1412,7 +1437,7 @@ async fn main() -> Result<()> {
             {
                 stats.lock().await.commands_denied += 1;
                 debug!(
-                    "Command {} ditolak dari {}",
+                    "Command {} denied from {}",
                     command, ctx.info.source.sender
                 );
                 return;
@@ -1429,7 +1454,7 @@ async fn main() -> Result<()> {
                 );
                 if !cooldown.lock().await.mark(&key) {
                     stats.lock().await.commands_cooldown += 1;
-                    debug!("Command {} dalam cooldown, dilewati", command);
+                    debug!("Command {} in cooldown, skipped", command);
                     return;
                 }
             }
@@ -1587,14 +1612,12 @@ async fn main() -> Result<()> {
                             0,
                         )
                         .await;
-                        warn!(
-                            "!repair: snapshot sesi dihapus; keluar untuk pairing ulang sebagai Android companion"
-                        );
+                        warn!("!repair: snapshot cleared, exiting for re-pair");
                         tokio::time::sleep(Duration::from_secs(2)).await;
                         std::process::exit(1);
                     }
                     Err(e) => {
-                        error!("!repair gagal menghapus snapshot sesi: {e}");
+                        error!("!repair failed: {e}");
                         reply_temporary(
                             &ctx,
                             format!("⚠️ Gagal menghapus sesi: {e}"),
@@ -1609,7 +1632,7 @@ async fn main() -> Result<()> {
             if command.eq_ignore_ascii_case("!rvo") {
                 // Stealth: jangan pernah balas ke chat asal, berhasil atau tidak.
                 if let Err(e) = handle_rvo(&ctx, target.clone(), &cache).await {
-                    warn!("RVO gagal: {e}");
+                    warn!("RVO failed: {e}");
                 }
                 return;
             }
@@ -1657,7 +1680,7 @@ async fn main() -> Result<()> {
     });
 
     let bot = builder.build().await?;
-    info!("Bot built successfully, starting...");
+    info!("Bot ready");
 
     // Pair as a phone-class companion. WhatsApp (November 2026) no longer
     // fans view-once media out to web-class linked devices; they get an empty
@@ -1678,16 +1701,13 @@ async fn main() -> Result<()> {
                 )
                 .await;
         }
-        info!(
-            "Companion profile: Android 13 (view-once dari pengguna lain didukung{})",
-            if already_paired {
-                "; sesi lama perlu !repair agar device props Android ikut terdaftar"
-            } else {
-                ""
-            }
-        );
+        if already_paired {
+            info!("Profile: Android 13 (existing session)");
+        } else {
+            info!("Profile: Android 13");
+        }
     } else {
-        info!("Companion profile: Web (view-once dari pengguna lain dibatasi WhatsApp)");
+        info!("Profile: Web");
     }
 
     let mut bot = bot.spawn();
@@ -1717,21 +1737,19 @@ async fn main() -> Result<()> {
                     ..
                 })
             );
-            info!("Bot berhenti sendiri: {:?}", outcome);
+            info!("Bot stopped: {:?}", outcome);
         }
         _ = shutdown_signal() => {
-            info!("Sinyal shutdown diterima, menutup sesi...");
+            info!("Shutting down...");
             let report = bot.shutdown().await;
-            info!("Bot shutdown selesai: {:?}", report.run);
+            info!("Shutdown complete: {:?}", report.run);
         }
     }
 
     if session_rejected {
         match session_store.clear_snapshot().await {
-            Ok(()) => warn!(
-                "Sesi WhatsApp ditolak server (logout/device removed). Snapshot dihapus; restart akan pairing ulang."
-            ),
-            Err(e) => error!("Gagal menghapus snapshot sesi yang ditolak: {e}"),
+            Ok(()) => warn!("Session rejected by server; snapshot cleared"),
+            Err(e) => error!("Snapshot clear failed: {e}"),
         }
     } else {
         // A Neon compute may need a moment to wake from autosuspend, so give the
@@ -1744,7 +1762,7 @@ async fn main() -> Result<()> {
                     break;
                 }
                 Err(e) => {
-                    error!("Flush terakhir snapshot sesi gagal (percobaan {attempt}/2): {e}");
+                    error!("Final snapshot failed ({attempt}/2): {e}");
                     if attempt < 2 {
                         tokio::time::sleep(Duration::from_secs(2)).await;
                     }
@@ -1752,7 +1770,7 @@ async fn main() -> Result<()> {
             }
         }
         if flushed && session_store.is_persistent() {
-            info!("Snapshot sesi terakhir sudah ditulis ke Postgres/Neon");
+            info!("Final snapshot saved");
         }
     }
 
@@ -1768,7 +1786,7 @@ async fn shutdown_signal() {
         let mut terminate = match signal(SignalKind::terminate()) {
             Ok(signal) => signal,
             Err(error) => {
-                warn!("Gagal memasang handler SIGTERM: {error}");
+                warn!("Failed to install SIGTERM handler: {error}");
                 let _ = tokio::signal::ctrl_c().await;
                 return;
             }
@@ -1960,11 +1978,11 @@ async fn reply_temporary(ctx: &MessageContext, text: impl Into<String>, ttl_secs
                     .revoke_message_raw(chat, message_id, RevokeType::Sender)
                     .await
                 {
-                    debug!("Gagal hapus balasan command: {e}");
+                    debug!("Reply revoke failed: {e}");
                 }
             });
         }
-        Err(e) => warn!("Gagal kirim balasan command: {e}"),
+        Err(e) => warn!("Reply failed: {e}"),
     }
 }
 
@@ -1997,10 +2015,7 @@ async fn handle_message_edit(
     };
     let Some(old) = old else {
         stats.lock().await.edits_missed += 1;
-        debug!(
-            "Edit {}: parent {} tidak ada di cache",
-            ctx.info.id, parent_id
-        );
+        debug!("Edit {}: parent {} not in cache", ctx.info.id, parent_id);
         return true;
     };
     stats.lock().await.edits_captured += 1;
@@ -2038,7 +2053,7 @@ async fn handle_message_edit(
             Some(jid) => jid,
             None => {
                 warn!(
-                    "TARGET_JID belum diset dan nomor bot belum diketahui; edit {} dilewati",
+                    "No TARGET_JID and bot number unknown; skipping edit {}",
                     parent_id
                 );
                 return true;
@@ -2062,13 +2077,10 @@ async fn handle_message_edit(
     match ctx.client.send_message(destination, out).await {
         Ok(_) => {
             stats.lock().await.edits_recovered += 1;
-            info!(
-                "Edit: message {} diedit oleh {}",
-                parent_id, old.sender_name
-            );
+            info!("Edit: {} by {}", parent_id, old.sender_name);
         }
         Err(e) => {
-            warn!("Gagal kirim notifikasi edit {}: {e}", parent_id);
+            warn!("Edit send failed {}: {e}", parent_id);
             stats.lock().await.send_failures += 1;
         }
     }
@@ -2087,7 +2099,7 @@ async fn chat_location(client: &Client, chat: &Jid, is_status: bool) -> String {
                 _ => "Grup (tanpa nama)".to_string(),
             },
             Err(e) => {
-                debug!("Gagal ambil nama grup {}: {e}", chat);
+                debug!("Group name fetch failed {}: {e}", chat);
                 "Grup".to_string()
             }
         }
@@ -2535,9 +2547,9 @@ fn env_flag(name: &str, default: bool) -> bool {
 /// content (and the token) to an unrelated host.
 fn validate_discord_webhook(raw: &str) -> Result<()> {
     let url = reqwest::Url::parse(raw)
-        .map_err(|e| anyhow::anyhow!("DISCORD_WEBHOOK_URL tidak valid: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("Invalid DISCORD_WEBHOOK_URL: {e}"))?;
     if url.scheme() != "https" {
-        anyhow::bail!("DISCORD_WEBHOOK_URL harus memakai https");
+        anyhow::bail!("DISCORD_WEBHOOK_URL must use https");
     }
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
     let is_discord = host == "discord.com"
@@ -2545,20 +2557,20 @@ fn validate_discord_webhook(raw: &str) -> Result<()> {
         || host == "discordapp.com"
         || host.ends_with(".discordapp.com");
     if !is_discord {
-        anyhow::bail!("DISCORD_WEBHOOK_URL harus memakai domain Discord");
+        anyhow::bail!("DISCORD_WEBHOOK_URL must use a Discord domain");
     }
     let segments: Vec<&str> = url
         .path_segments()
         .map(|segments| segments.collect())
         .unwrap_or_default();
     let Some(index) = segments.iter().position(|segment| *segment == "webhooks") else {
-        anyhow::bail!("DISCORD_WEBHOOK_URL bukan URL webhook Discord");
+        anyhow::bail!("DISCORD_WEBHOOK_URL is not a Discord webhook URL");
     };
     if segments.len() < index + 3
         || segments[index + 1].is_empty()
         || segments[index + 2].is_empty()
     {
-        anyhow::bail!("DISCORD_WEBHOOK_URL tidak memuat id/token webhook");
+        anyhow::bail!("DISCORD_WEBHOOK_URL has no webhook id/token");
     }
     Ok(())
 }
@@ -2807,7 +2819,7 @@ async fn discord_worker(
             Ok(()) => {
                 stats.lock().await.discord_archived += 1;
                 info!(
-                    "Discord: media {} dari {} terarsip",
+                    "Discord archived: {} from {}",
                     job.cached.id, job.cached.sender_name
                 );
             }
@@ -2816,21 +2828,21 @@ async fn discord_worker(
                     ArchiveFailure::TooLarge { size, limit } => {
                         stats.lock().await.discord_too_large += 1;
                         format!(
-                            "media {:.1} MB melebihi batas {} MB",
+                            "media {:.1} MB exceeds {} MB limit",
                             size as f64 / 1024.0 / 1024.0,
                             limit / (1024 * 1024)
                         )
                     }
                     ArchiveFailure::Unsupported => {
                         stats.lock().await.discord_skipped += 1;
-                        "media tidak didukung untuk arsip".to_string()
+                        "unsupported media type for archive".to_string()
                     }
                     ArchiveFailure::Failed(e) => {
                         stats.lock().await.discord_failed += 1;
                         e.to_string()
                     }
                 };
-                warn!("Discord: gagal arsip {}: {reason}", job.cached.id);
+                warn!("Discord: archive failed {}: {reason}", job.cached.id);
                 fallback_after_failure(&job, &config, &stats, &reason).await;
             }
         }
@@ -2857,7 +2869,7 @@ async fn archive_to_discord(
         media.length,
         media.media_type,
     )
-    .map_err(|e| ArchiveFailure::Failed(anyhow::anyhow!("metadata media tidak valid: {e}")))?;
+    .map_err(|e| ArchiveFailure::Failed(anyhow::anyhow!("invalid media metadata: {e}")))?;
 
     // Bound both wire and plaintext bytes; ureq supports streaming downloads.
     let limits = DownloadLimits::new(
@@ -2868,7 +2880,7 @@ async fn archive_to_discord(
         .client
         .download(&params, limits)
         .await
-        .map_err(|e| ArchiveFailure::Failed(anyhow::anyhow!("download media gagal: {e}")))?;
+        .map_err(|e| ArchiveFailure::Failed(anyhow::anyhow!("media download failed: {e}")))?;
 
     if bytes.len() as u64 > config.max_file_bytes {
         return Err(ArchiveFailure::TooLarge {
@@ -2905,10 +2917,7 @@ async fn fallback_after_failure(
         .send_message(job.destination.clone(), warning)
         .await
     {
-        warn!(
-            "Discord: gagal kirim peringatan fallback {}: {e}",
-            job.cached.id
-        );
+        warn!("Discord warning failed {}: {e}", job.cached.id);
         stats.lock().await.send_failures += 1;
     }
     if config.fallback_forward {
@@ -2917,7 +2926,7 @@ async fn fallback_after_failure(
             .forward_message(job.destination.clone(), job.cached.message.as_ref())
             .await
         {
-            warn!("Discord: fallback forward {} gagal: {e}", job.cached.id);
+            warn!("Discord: fallback forward {} failed: {e}", job.cached.id);
             stats.lock().await.send_failures += 1;
         }
     }
@@ -3007,10 +3016,7 @@ async fn post_discord(
                     let wait = retry_after
                         .unwrap_or(f64::from(attempt) * 2.0)
                         .clamp(0.5, 30.0);
-                    warn!(
-                        "Discord webhook {} (percobaan {attempt}/3), ulangi dalam {wait:.1}s",
-                        status
-                    );
+                    warn!("Discord webhook {status} ({attempt}/3), retry {wait:.1}s");
                     tokio::time::sleep(Duration::from_secs_f64(wait)).await;
                     continue;
                 }
@@ -3025,7 +3031,7 @@ async fn post_discord(
                 // webhook token never reaches the logs.
                 let message = error.without_url().to_string();
                 if attempt < 3 {
-                    warn!("Discord webhook error (percobaan {attempt}/3): {message}");
+                    warn!("Discord webhook ({attempt}/3): {message}");
                     tokio::time::sleep(Duration::from_secs(u64::from(attempt) * 2)).await;
                     continue;
                 }
@@ -3035,7 +3041,7 @@ async fn post_discord(
     }
 
     Err(anyhow::anyhow!(
-        "Discord webhook gagal: {}",
+        "Discord webhook failed: {}",
         last_error.unwrap_or_else(|| "unknown".to_string())
     ))
 }
@@ -3169,7 +3175,7 @@ async fn handle_rvo(
         .and_then(|e| e.context_info.as_option());
 
     let Some(context) = context else {
-        anyhow::bail!("tidak ada pesan yang direply");
+        anyhow::bail!("no message was replied to");
     };
 
     let stanza_id = context.stanza_id.as_deref().filter(|id| !id.is_empty());
@@ -3191,29 +3197,29 @@ async fn handle_rvo(
         Some(msg) if cache_used => msg,
         _ => match quoted {
             Some(q) => Arc::new(q.clone()),
-            None => anyhow::bail!("tidak ada pesan yang direply"),
+            None => anyhow::bail!("no message was replied to"),
         },
     };
 
     let Some(base) = view_once_media(source.as_ref()) else {
         warn!(
-            "RVO: quote bukan media view once (stanza_id={:?}, quoted={}, cache={})",
+            "RVO: not view-once (stanza={:?}, quoted={}, cache={})",
             stanza_id,
             quoted.is_some(),
             cache_used
         );
-        anyhow::bail!("pesan yang direply bukan media view once yang didukung");
+        anyhow::bail!("the replied message is not supported view-once media");
     };
 
     let Some(media) = extract_media_info(base) else {
         warn!(
-            "RVO: metadata media tidak lengkap (stanza_id={:?}, cache={})",
+            "RVO: missing metadata (stanza={:?}, cache={})",
             stanza_id, cache_used
         );
-        anyhow::bail!("metadata media tidak lengkap");
+        anyhow::bail!("media metadata incomplete");
     };
     if !matches!(media.kind, "image" | "video" | "audio") {
-        anyhow::bail!("jenis media view once tidak didukung: {}", media.kind);
+        anyhow::bail!("unsupported view-once media type: {}", media.kind);
     }
 
     let params = DownloadParams::encrypted(
@@ -3279,7 +3285,7 @@ async fn handle_rvo(
         Some(jid) => jid,
         None => match ctx.client.pn() {
             Some(jid) => jid,
-            None => anyhow::bail!("nomor bot tidak diketahui, media tidak dikirim"),
+            None => anyhow::bail!("bot number unknown; media not sent"),
         },
     };
     ctx.client.send_message(destination, out).await?;
@@ -3302,7 +3308,7 @@ async fn send_cached_message(
         let _ = client.send_message(target, notice).await?;
 
         if let Err(e) = client.forward_message(target, proto).await {
-            warn!("Gagal forward {}: {e}", cached.msg_type);
+            warn!("Forward failed {}: {e}", cached.msg_type);
             let mut fallback = wa::Message::default();
             fallback.conversation = Some(format!(
                 "⚠️ {} gagal diteruskan.",

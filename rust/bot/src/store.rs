@@ -144,9 +144,7 @@ impl PostgresStore {
     /// `None`/empty falls back to [`PostgresStore::in_memory`] with a warning.
     pub async fn connect(database_url: Option<&str>) -> AnyResult<Self> {
         let Some(url) = database_url.map(str::trim).filter(|url| !url.is_empty()) else {
-            warn!(
-                "DATABASE_URL belum diset: sesi WhatsApp hanya ada di RAM dan akan hilang saat restart"
-            );
+            warn!("DATABASE_URL empty: session is RAM-only");
             return Ok(Self::in_memory());
         };
 
@@ -160,7 +158,7 @@ impl PostgresStore {
             .acquire_timeout(Duration::from_secs(10))
             .connect(url)
             .await
-            .context("gagal konek ke Postgres/Neon (DATABASE_URL)")?;
+            .context("failed to connect to Postgres/Neon (DATABASE_URL)")?;
 
         sqlx::query(&format!(
             "CREATE TABLE IF NOT EXISTS {SNAPSHOT_TABLE} (
@@ -171,7 +169,7 @@ impl PostgresStore {
         ))
         .execute(&pool)
         .await
-        .context("gagal membuat tabel snapshot sesi")?;
+        .context("failed to create the session snapshot table")?;
 
         let row = sqlx::query(&format!(
             "SELECT payload FROM {SNAPSHOT_TABLE} WHERE id = $1"
@@ -179,14 +177,14 @@ impl PostgresStore {
         .bind(SNAPSHOT_ID)
         .fetch_optional(&pool)
         .await
-        .context("gagal membaca snapshot sesi dari Postgres/Neon")?;
+        .context("failed to read session snapshot from Postgres/Neon")?;
 
         let inner = InMemoryBackend::new();
         let (snapshot, persisted_device) = match row {
             Some(row) => {
                 let payload: Vec<u8> = row.try_get("payload")?;
                 let mut snapshot: Snapshot = bincode::deserialize(&payload)
-                    .context("snapshot sesi di Postgres/Neon rusak (bincode)")?;
+                    .context("session snapshot in Postgres/Neon is corrupt (bincode)")?;
 
                 // A snapshot whose device has no phone number (pn) was written
                 // before pairing completed: the backend materializes a default
@@ -195,15 +193,12 @@ impl PostgresStore {
                 // authenticate an unregistered session, which the server
                 // rejects with 401 forever. Treat it as an empty database.
                 if !snapshot.device.as_ref().is_some_and(Device::is_registered) {
-                    warn!(
-                        "Snapshot sesi di Postgres/Neon belum terdaftar ({} bytes); dihapus, mulai pairing baru",
-                        payload.len()
-                    );
+                    warn!("Snapshot not registered ({} bytes); deleted", payload.len());
                     sqlx::query(&format!("DELETE FROM {SNAPSHOT_TABLE} WHERE id = $1"))
                         .bind(SNAPSHOT_ID)
                         .execute(&pool)
                         .await
-                        .context("gagal menghapus snapshot sesi yang belum terdaftar")?;
+                        .context("failed to delete unregistered session snapshot")?;
                     (Snapshot::default(), false)
                 } else {
                     replay(&inner, &snapshot).await?;
@@ -213,15 +208,12 @@ impl PostgresStore {
                     // let a later retention sweep drop rows the live backend still
                     // holds, and lose them on the next restart.
                     reset_replay_timestamps(&mut snapshot);
-                    info!(
-                        "Snapshot sesi dimuat dari Postgres/Neon ({} bytes)",
-                        payload.len()
-                    );
+                    info!("Snapshot loaded ({} bytes)", payload.len());
                     (snapshot, true)
                 }
             }
             None => {
-                info!("Postgres/Neon kosong: sesi baru akan dipairing");
+                info!("Postgres empty: new pairing");
                 (Snapshot::default(), false)
             }
         };
@@ -283,8 +275,8 @@ impl PostgresStore {
             if !cache.dirty {
                 return Ok(());
             }
-            let payload =
-                bincode::serialize(&cache.snapshot).context("gagal serialize snapshot sesi")?;
+            let payload = bincode::serialize(&cache.snapshot)
+                .context("failed to serialize session snapshot")?;
             let has_device = cache.snapshot.device.is_some();
             // A write that lands during the Postgres round trip sets dirty back
             // to true, so the next flush picks it up. On failure we restore it
@@ -312,16 +304,13 @@ impl PostgresStore {
                 if has_device {
                     self.persist.first_flush_done.store(true, Ordering::Release);
                 }
-                info!(
-                    "Snapshot sesi ditulis ke Postgres/Neon ({} bytes)",
-                    payload.len()
-                );
+                info!("Snapshot written ({} bytes)", payload.len());
                 Ok(())
             }
             Err(error) => {
                 self.persist.cache.lock().await.dirty = true;
                 Err(anyhow::Error::new(error)
-                    .context("gagal menulis snapshot sesi ke Postgres/Neon"))
+                    .context("failed to write session snapshot to Postgres/Neon"))
             }
         }
     }
@@ -346,7 +335,7 @@ impl PostgresStore {
             .bind(SNAPSHOT_ID)
             .execute(pool)
             .await
-            .context("gagal menghapus snapshot sesi dari Postgres/Neon")?;
+            .context("failed to delete session snapshot from Postgres/Neon")?;
 
         let mut cache = self.persist.cache.lock().await;
         cache.snapshot = Snapshot::default();
@@ -466,7 +455,7 @@ async fn replay(inner: &InMemoryBackend, snapshot: &Snapshot) -> AnyResult<()> {
                 secret: secret
                     .as_slice()
                     .try_into()
-                    .context("snapshot sesi memuat message secret dengan panjang salah")?,
+                    .context("session snapshot contains a message secret with the wrong length")?,
                 expires_at: *expires_at,
                 message_ts: *message_ts,
             });

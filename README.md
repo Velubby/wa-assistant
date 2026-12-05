@@ -217,12 +217,13 @@ Di Windows, set variabel lingkungan lewat PowerShell lalu jalankan
 
 | Variabel | Default | Keterangan |
 |---|---|---|
-| `PAIR_PHONE` | kosong → QR | Nomor untuk login pairing code (format internasional, angka saja). |
+| `PAIR_PHONE` | kosong → QR | Nomor untuk login pairing code (format internasional; `+`, spasi, dan tanda hubung dibuang otomatis). |
 | `TARGET_JID` | akun bot sendiri | Chat tujuan notifikasi, mis. `6281234567890@s.whatsapp.net`. |
 | `PORT` | `8080` | Port HTTP health check. |
 | `DATABASE_URL` | kosong → RAM saja | Connection string Postgres/Neon untuk snapshot sesi. Tanpa ini sesi hilang saat restart. |
 | `DB_FLUSH_INTERVAL_SECS` | `900` | Interval snapshot sesi ke Postgres/Neon (detik). Snapshot hanya ditulis jika ada perubahan. |
 | `COMPANION_PLATFORM` | `android` | Profil companion saat pairing. `android` menerima view-once dari pengguna lain; `web` = perilaku lama (media ditahan WhatsApp). Sesi yang sudah terpairing perlu `!repair` untuk pindah profil. |
+| `WA_VERSION` | versi bawaan library | Pin versi WhatsApp (`major.minor.revision`, mis. `2.3000.1052559453`). Default memakai versi bawaan library dan melewati fetch `sw.js`, sehingga tidak terkena HTTP 429 di Render. |
 | `OWNER_JID` | kosong = semua orang | JID yang boleh menjalankan `!antidelete`, `!cache`, `!rvo`, dan `!repair`; pisahkan dengan koma. |
 | `DISCORD_WEBHOOK_URL` | kosong = nonaktif | URL webhook Discord. Jika diset, media yang dihapus diarsipkan ke Discord dan WhatsApp hanya menerima teks. Simpan sebagai secret. |
 | `DISCORD_MAX_FILE_MB` | `20` | Batas ukuran file arsip. Discord free tier 20 MB (Agustus 2026); server boost/Nitro bisa lebih besar. |

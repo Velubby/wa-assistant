@@ -27,6 +27,11 @@ services:
       # !repair (delete the snapshot, then pair again).
       - key: COMPANION_PLATFORM
         value: android
+      # Optional WhatsApp build pin (major.minor.revision). The library's
+      # built-in version is used when unset, avoiding the sw.js fetch that
+      # frequently returns HTTP 429 on cloud IPs.
+      - key: WA_VERSION
+        sync: false
       # WhatsApp number that receives the anti-delete notifications.
       - key: TARGET_JID
         sync: false

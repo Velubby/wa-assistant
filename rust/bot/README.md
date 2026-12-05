@@ -105,12 +105,13 @@ RUST_LOG=info \
 
 | Variable | Meaning |
 |---|---|
-| `PAIR_PHONE` | Phone number for pairing-code login (digits, international). Omit to use a QR code. |
+| `PAIR_PHONE` | Phone number for pairing-code login (international digits; `+`, spaces, and dashes are stripped). Omit to use a QR code. |
 | `TARGET_JID` | Chat that receives anti-delete notifications. If unset, notifications go to this bot's own account ("message yourself"). Never defaults to a hardcoded number. |
 | `PORT` | HTTP health-check port (default `8080`). |
 | `DATABASE_URL` | Postgres/Neon connection string. Unset/empty = RAM-only session (lost on restart). |
 | `DB_FLUSH_INTERVAL_SECS` | How often a dirty session snapshot is written to Postgres/Neon (default `900`, minimum `1`). |
 | `COMPANION_PLATFORM` | `android` (default) pairs as a phone-class companion so view-once media from other users is delivered; `web` restores the old web-class profile. Changing it on an already paired session requires `!repair` first. |
+| `WA_VERSION` | Pin the WhatsApp version as `major.minor.revision` instead of using the library's built-in build. The pin also skips the `web.whatsapp.com/sw.js` fetch, which cloud IPs often get rate-limited (HTTP 429) on. Leave unset unless the built-in version is rejected. |
 | `OWNER_JID` | Comma-separated JIDs allowed to run `!antidelete`, `!cache`, `!rvo`, and `!repair`. Empty = anyone (legacy). `!ping`/`!stats`/`!help`/`!health`/`!version` are always public. |
 | `DISCORD_WEBHOOK_URL` | Optional Discord webhook. When set, deleted media is uploaded there and WhatsApp receives only a text notification. Keep it secret. |
 | `DISCORD_MAX_FILE_MB` | Max archived file size in MB (default `20`; Discord free tier is 20 MB as of August 2026). |

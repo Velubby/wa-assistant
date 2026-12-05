@@ -81,10 +81,11 @@ Pairing code (tanpa scan QR):
 |---|---|---|
 | `PORT` | `8080` (`run.bat`: `8787`) | Port HTTP health check |
 | `TARGET_JID` | **nomor akun bot sendiri** | Tujuan notifikasi, format `628xx@s.whatsapp.net` |
-| `PAIR_PHONE` | kosong → QR | Nomor untuk login pairing code |
+| `PAIR_PHONE` | kosong → QR | Nomor untuk login pairing code; `+`, spasi, dan tanda hubung otomatis dibuang |
 | `DATABASE_URL` | kosong → RAM saja | Connection string Postgres/Neon untuk snapshot sesi |
 | `DB_FLUSH_INTERVAL_SECS` | `900` | Interval tulis snapshot sesi (detik); Neon tetap bisa auto-suspend di antaranya |
 | `COMPANION_PLATFORM` | `android` | Profil companion saat pairing: `android` menerima view-once dari pengguna lain; `web` = perilaku lama (view-once dibatasi WhatsApp). Sesi yang sudah terpairing perlu `!repair` untuk pindah profil |
+| `WA_VERSION` | versi bawaan library | Pin versi WhatsApp (`major.minor.revision`, mis. `2.3000.1052559453`). Build ini memakai versi bawaan library dan tidak memanggil `web.whatsapp.com/sw.js`, sehingga aman dari HTTP 429 |
 | `CACHE_MAX` | `500` | Jumlah pesan maksimum di cache (lihat §4) |
 | `CACHE_TTL_DAYS` | `7` | Umur maksimum entri cache, dalam hari |
 | `COMMAND_MAX_AGE_SECS` | `300` | Command lebih tua dari ini diabaikan (backlog offline) |
@@ -431,11 +432,12 @@ GET http://127.0.0.1:8787/health
 | Notifikasi tidak muncul | Jendela/terminal bot tertutup, atau pesan dikirim sebelum bot start |
 | Notifikasi masuk ke nomor sendiri | Normal kalau `TARGET_JID` belum diset |
 | QR tidak terbaca | Perbesar font console (Properties → Font → Consolas 16) atau pakai pairing code |
-| Diminta pairing terus | `DATABASE_URL` kosong/gagal ditulis, atau snapshot sesi di Neon terhapus — cek log `Snapshot sesi`, lalu pair ulang |
+| Tidak ada baris `Pairing code:` di log Render | Pastikan service benar-benar restart setelah `!repair` (kalau statusnya *Crashed*, klik *Restart*). Log harus menampilkan `Waiting for pairing code...`; kalau ada `PAIR_PHONE empty or invalid; falling back to QR`, isi `PAIR_PHONE` lalu redeploy. Kalau muncul `Pairing code failed`/timeout, baca pesan errornya — akun WhatsApp Business ditolak untuk link Android. Log lama yang berisi `failed to resolve app version ... 429` sudah diatasi: build terbaru memakai versi bawaan library, bukan fetch `sw.js`. |
+| Diminta pairing terus | `DATABASE_URL` kosong/gagal ditulis, atau snapshot sesi di Neon terhapus — cek log `Snapshot failed`/`Snapshot loaded`, lalu pair ulang |
 | Log `Got LoggedOut connect failure` (401) | Sesi tersimpan sudah tidak berlaku (device di-unlink/ditolak server). Build terbaru menghapus snapshot otomatis; restart service sekali lagi untuk pairing ulang. Kalau masih lama, hapus manual: `DELETE FROM wa_bot_state;` |
 | Media gagal tampil | Batasan yang sudah diketahui (lihat §4) |
 | `!rvo` gagal untuk view-once orang lain, log/`!health` menaikkan `view_once_unavailable` | Sesi masih companion web. Jalankan `!repair`, hapus perangkat lama di WhatsApp → *Linked devices*, lalu masukkan pairing code baru dari log Render |
-| Media tidak masuk Discord | Cek `DISCORD_WEBHOOK_URL`, ukuran file vs `DISCORD_MAX_FILE_MB`, dan log `Discord: gagal arsip` |
+| Media tidak masuk Discord | Cek `DISCORD_WEBHOOK_URL`, ukuran file vs `DISCORD_MAX_FILE_MB`, dan log `Discord: archive failed` |
 
 Untuk melihat log koneksi:
 
