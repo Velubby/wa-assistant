@@ -93,6 +93,16 @@ half-registered device. If WhatsApp invalidates the stored session (401 logout
 or the device is unlinked from the phone), the snapshot is deleted; the next
 start prints a fresh pairing code instead of retrying the dead session.
 
+Render's zero-downtime deploy starts the new instance before stopping the old
+one. Both share the same WhatsApp device identity, so the new socket is rejected
+with `conflict=replaced`, which the library treats as terminal. If that conflict
+arrives within 30 seconds of startup, the bot keeps `/health` green, waits 90
+seconds for Render to stop the previous instance, then builds a fresh client and
+reconnects. A conflict on a long-running instance is a handoff from a newer
+deploy: the snapshot is flushed and the process exits. The final snapshot is
+skipped only when a startup conflict is cancelled before this instance ever
+served the session.
+
 `/health` reads RAM only and never queries Postgres, so a monitoring ping does
 not wake a suspended Neon compute. Without `DATABASE_URL`, the session is
 RAM-only and is lost on restart; that mode is intended for local development.

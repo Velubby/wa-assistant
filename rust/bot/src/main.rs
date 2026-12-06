@@ -182,6 +182,16 @@ const PAIR_RETRY_THROTTLED: Duration = Duration::from_secs(60);
 const PAIR_RETRY_SERVER: Duration = Duration::from_secs(30);
 const PAIR_SOCKET_WAIT: Duration = Duration::from_secs(60);
 
+/// Render keeps the previous instance (and its WhatsApp socket) alive for 60
+/// seconds after the new instance passes its health check, then gives it up to
+/// 30 more seconds to exit. A new instance that reaches WhatsApp during that
+/// window is rejected with `conflict=replaced`, which the library treats as
+/// terminal. Wait out the overlap instead of exiting.
+const CONFLICT_RETRY_WAIT: Duration = Duration::from_secs(90);
+/// A replaced conflict this soon after a bot start is the deploy overlap, not
+/// a long-running session being taken over by a newer instance.
+const CONFLICT_STARTUP_WINDOW: Duration = Duration::from_secs(30);
+
 struct MessageCache {
     messages: HashMap<String, CachedMessage>,
     /// Insertion order used for eviction. Existing ids are moved to the back.
@@ -1114,6 +1124,16 @@ async fn main() -> Result<()> {
         }
     });
 
+    // One shutdown signal for the whole process. It outlives individual bot
+    // builds so a SIGTERM that lands while a conflict retry is being rebuilt is
+    // not missed and Render never has to SIGKILL the process before the final
+    // snapshot.
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+
     // Write-behind flusher. The first device save after pairing wakes it
     // immediately so a restart does not force another pairing; later saves ride
     // the normal interval, keeping Neon asleep between snapshots.
@@ -1150,32 +1170,43 @@ async fn main() -> Result<()> {
         });
     }
 
-    let mut builder = Bot::builder()
-        .with_backend(session_store.clone())
-        .with_version(wa_version)
-        .skip_history_sync();
+    let mut session_rejected = false;
+    let mut skip_final_flush = false;
 
-    if let Some(phone) = pair_phone {
-        info!("Waiting for pairing code...");
-        let pair_options = PairCodeOptions {
-            phone_number: phone,
-            ..Default::default()
-        };
-        // The library's `with_pair_code` task is one-shot: it requests a code
-        // once and never retries. A short network flap at startup (common on
-        // Render) would leave the bot unpaired until the next manual restart.
-        // These handlers turn the error/refresh events into bounded retries.
-        let pair_failures = Arc::new(AtomicU32::new(0));
-        let pair_queued = Arc::new(AtomicBool::new(false));
+    // Rebuild the bot when a Render deploy overlaps with the previous instance.
+    // Each build starts a fresh client over the same in-memory backend, so the
+    // handlers and caches above survive the reconnect.
+    loop {
+        let run_started = Instant::now();
+        let mut builder = Bot::builder()
+            .with_backend(session_store.clone())
+            .with_version(wa_version)
+            .skip_history_sync();
 
-        let issued_failures = pair_failures.clone();
-        let error_client_options = pair_options.clone();
-        let error_failures = pair_failures.clone();
-        let error_queued = pair_queued.clone();
-        let refresh_options = pair_options.clone();
-        let refresh_queued = pair_queued.clone();
+        let restored_session = session_store.has_saved_session().await;
+        if restored_session {
+            info!("WhatsApp session restored; skipping pairing");
+        } else if let Some(phone) = pair_phone.clone() {
+            info!("Waiting for pairing code...");
+            let pair_options = PairCodeOptions {
+                phone_number: phone,
+                ..Default::default()
+            };
+            // The library's `with_pair_code` task is one-shot: it requests a code
+            // once and never retries. A short network flap at startup (common on
+            // Render) would leave the bot unpaired until the next manual restart.
+            // These handlers turn the error/refresh events into bounded retries.
+            let pair_failures = Arc::new(AtomicU32::new(0));
+            let pair_queued = Arc::new(AtomicBool::new(false));
 
-        builder = builder
+            let issued_failures = pair_failures.clone();
+            let error_client_options = pair_options.clone();
+            let error_failures = pair_failures.clone();
+            let error_queued = pair_queued.clone();
+            let refresh_options = pair_options.clone();
+            let refresh_queued = pair_queued.clone();
+
+            builder = builder
             .with_pair_code(pair_options)
             .on_pair_code(move |code, timeout| {
                 let failures = issued_failures.clone();
@@ -1205,136 +1236,136 @@ async fn main() -> Result<()> {
                     queue_pair_request(client, options, queued, Duration::from_secs(1));
                 }
             });
-    } else {
-        info!("PAIR_PHONE empty or invalid; falling back to QR");
-        builder = builder.on_qr_code(|code, _timeout| async move {
-            print_qr(code.as_str());
-        });
-    }
+        } else {
+            info!("PAIR_PHONE empty or invalid; falling back to QR");
+            builder = builder.on_qr_code(|code, _timeout| async move {
+                print_qr(code.as_str());
+            });
+        }
 
-    // ---- handler 0: cache view-once placeholders ----
-    // A web-class companion only receives <unavailable type="view_once"> for
-    // view-once media sent by others. Caching a placeholder makes a later
-    // delete detectable even though the media itself is not on this device.
-    let stub_cache = state.message_cache.clone();
-    let stub_stats = state.stats.clone();
-    builder = builder.on_event_for(
-        &[EventKind::UndecryptableMessage],
-        move |event: Arc<Event>, _client: Arc<Client>| {
-            let cache = stub_cache.clone();
-            let stats = stub_stats.clone();
+        // ---- handler 0: cache view-once placeholders ----
+        // A web-class companion only receives <unavailable type="view_once"> for
+        // view-once media sent by others. Caching a placeholder makes a later
+        // delete detectable even though the media itself is not on this device.
+        let stub_cache = state.message_cache.clone();
+        let stub_stats = state.stats.clone();
+        builder = builder.on_event_for(
+            &[EventKind::UndecryptableMessage],
+            move |event: Arc<Event>, _client: Arc<Client>| {
+                let cache = stub_cache.clone();
+                let stats = stub_stats.clone();
+                async move {
+                    let Event::UndecryptableMessage(stub) = event.as_ref() else {
+                        return;
+                    };
+                    if !stub.is_unavailable || stub.unavailable_type != UnavailableType::ViewOnce {
+                        return;
+                    }
+
+                    let info = &stub.info;
+                    let id = info.id.to_string();
+                    // The concrete message may already be cached (phone-class
+                    // companion) or the stub may be redelivered. Keep the first
+                    // entry and count each withheld view-once exactly once.
+                    let mut cache = cache.lock().await;
+                    if cache.peek(&id).is_some() {
+                        return;
+                    }
+                    info!("View-once unavailable: {}", info.id);
+                    cache.insert(CachedMessage {
+                        id,
+                        from: info.source.chat.clone(),
+                        sender: info.source.sender.clone(),
+                        sender_name: sender_name_for(info),
+                        body: "Media view once tidak tersedia untuk perangkat tertaut".to_string(),
+                        msg_type: VIEW_ONCE_UNAVAILABLE.to_string(),
+                        message: Arc::new(wa::Message::default()),
+                        timestamp: info.timestamp.timestamp() as u64,
+                        cached_at: current_timestamp(),
+                    });
+                    drop(cache);
+                    stats.lock().await.view_once_unavailable += 1;
+                }
+            },
+        );
+
+        // ---- handler 1: cache incoming messages ----
+        let cache_a = state.message_cache.clone();
+        let stats_a = state.stats.clone();
+        let status_a = state.status_cache.clone();
+        builder = builder.on_message(move |ctx: MessageContext| {
+            let cache = cache_a.clone();
+            let stats = stats_a.clone();
+            let status = status_a.clone();
+            let msg = ctx.message.clone();
+            let info = ctx.info.clone();
+
             async move {
-                let Event::UndecryptableMessage(stub) = event.as_ref() else {
-                    return;
-                };
-                if !stub.is_unavailable || stub.unavailable_type != UnavailableType::ViewOnce {
+                if msg.protocol_message.is_set() {
                     return;
                 }
 
-                let info = &stub.info;
-                let id = info.id.to_string();
-                // The concrete message may already be cached (phone-class
-                // companion) or the stub may be redelivered. Keep the first
-                // entry and count each withheld view-once exactly once.
-                let mut cache = cache.lock().await;
-                if cache.peek(&id).is_some() {
+                let from = info.source.chat.clone();
+                // Newsletters/channels are noisy and have no anti-delete value.
+                if from.is_newsletter() {
                     return;
                 }
-                info!("View-once unavailable: {}", info.id);
-                cache.insert(CachedMessage {
-                    id,
-                    from: info.source.chat.clone(),
-                    sender: info.source.sender.clone(),
-                    sender_name: sender_name_for(info),
-                    body: "Media view once tidak tersedia untuk perangkat tertaut".to_string(),
-                    msg_type: VIEW_ONCE_UNAVAILABLE.to_string(),
-                    message: Arc::new(wa::Message::default()),
-                    timestamp: info.timestamp.timestamp() as u64,
-                    cached_at: current_timestamp(),
-                });
-                drop(cache);
-                stats.lock().await.view_once_unavailable += 1;
-            }
-        },
-    );
 
-    // ---- handler 1: cache incoming messages ----
-    let cache_a = state.message_cache.clone();
-    let stats_a = state.stats.clone();
-    let status_a = state.status_cache.clone();
-    builder = builder.on_message(move |ctx: MessageContext| {
-        let cache = cache_a.clone();
-        let stats = stats_a.clone();
-        let status = status_a.clone();
-        let msg = ctx.message.clone();
-        let info = ctx.info.clone();
+                // Status updates go into a separate, small cache (max 500).
+                if from.is_status_broadcast() {
+                    let mut sc = status.lock().await;
+                    sc.insert(CachedMessage {
+                        id: info.id.to_string(),
+                        from: from.clone(),
+                        sender: info.source.sender.clone(),
+                        sender_name: sender_name_for(&info),
+                        body: extract_message_text(msg.as_ref()),
+                        msg_type: classify_message_type(msg.as_ref()),
+                        message: msg.clone(),
+                        timestamp: info.timestamp.timestamp() as u64,
+                        cached_at: current_timestamp(),
+                    });
+                    stats.lock().await.statuses_captured += 1;
+                    return;
+                }
 
-        async move {
-            if msg.protocol_message.is_set() {
-                return;
-            }
+                let sender_jid = info.source.sender.clone();
+                let sender_name = sender_name_for(&info);
 
-            let from = info.source.chat.clone();
-            // Newsletters/channels are noisy and have no anti-delete value.
-            if from.is_newsletter() {
-                return;
-            }
+                let body = extract_message_text(msg.as_ref());
+                let msg_type = classify_message_type(msg.as_ref());
 
-            // Status updates go into a separate, small cache (max 500).
-            if from.is_status_broadcast() {
-                let mut sc = status.lock().await;
-                sc.insert(CachedMessage {
+                let cached = CachedMessage {
                     id: info.id.to_string(),
-                    from: from.clone(),
-                    sender: info.source.sender.clone(),
-                    sender_name: sender_name_for(&info),
-                    body: extract_message_text(msg.as_ref()),
-                    msg_type: classify_message_type(msg.as_ref()),
+                    from: info.source.chat.clone(),
+                    sender: sender_jid,
+                    sender_name,
+                    body,
+                    msg_type: msg_type.clone(),
                     message: msg.clone(),
                     timestamp: info.timestamp.timestamp() as u64,
                     cached_at: current_timestamp(),
-                });
-                stats.lock().await.statuses_captured += 1;
-                return;
+                };
+
+                cache.lock().await.insert(cached);
+                stats.lock().await.captured += 1;
+                debug!("Cache {}: {}", msg_type, info.id);
             }
+        });
 
-            let sender_jid = info.source.sender.clone();
-            let sender_name = sender_name_for(&info);
+        // ---- handler 2: revoke -> anti-delete ----
+        let cache_b = state.message_cache.clone();
+        let anti_delete_b = state.anti_delete_enabled.clone();
+        let target_b = state.target_jid.clone();
+        let stats_b = state.stats.clone();
+        let status_b = state.status_cache.clone();
+        let discord_b = state.discord.clone();
+        // 1000 recent revokes, 1 hour TTL: enough to swallow a redelivered drain.
+        let dedup_b = Arc::new(Mutex::new(RecentSet::new(1000, Duration::from_secs(3600))));
+        let backlog_age = backlog_max_age_hours;
+        let backlog_max = backlog_max_notifications;
 
-            let body = extract_message_text(msg.as_ref());
-            let msg_type = classify_message_type(msg.as_ref());
-
-            let cached = CachedMessage {
-                id: info.id.to_string(),
-                from: info.source.chat.clone(),
-                sender: sender_jid,
-                sender_name,
-                body,
-                msg_type: msg_type.clone(),
-                message: msg.clone(),
-                timestamp: info.timestamp.timestamp() as u64,
-                cached_at: current_timestamp(),
-            };
-
-            cache.lock().await.insert(cached);
-            stats.lock().await.captured += 1;
-            debug!("Cache {}: {}", msg_type, info.id);
-        }
-    });
-
-    // ---- handler 2: revoke -> anti-delete ----
-    let cache_b = state.message_cache.clone();
-    let anti_delete_b = state.anti_delete_enabled.clone();
-    let target_b = state.target_jid.clone();
-    let stats_b = state.stats.clone();
-    let status_b = state.status_cache.clone();
-    let discord_b = state.discord.clone();
-    // 1000 recent revokes, 1 hour TTL: enough to swallow a redelivered drain.
-    let dedup_b = Arc::new(Mutex::new(RecentSet::new(1000, Duration::from_secs(3600))));
-    let backlog_age = backlog_max_age_hours;
-    let backlog_max = backlog_max_notifications;
-
-    builder = builder.on_event_for(
+        builder = builder.on_event_for(
         &[EventKind::Messages],
         move |event: Arc<Event>, client: Arc<Client>| {
             let cache = cache_b.clone();
@@ -1563,21 +1594,24 @@ async fn main() -> Result<()> {
         },
     );
 
-    // ---- handler 3: edits, commands and !rvo ----
-    let anti_delete_c = state.anti_delete_enabled.clone();
-    let started_c = state.started_at.clone();
-    let target_c = state.target_jid.clone();
-    let stats_c = state.stats.clone();
-    let cache_c = state.message_cache.clone();
-    let status_c = state.status_cache.clone();
-    let discord_c = state.discord.clone();
-    let store_c = state.session_store.clone();
-    let command_max_age = command_max_age_secs;
-    let cooldown = Arc::new(Mutex::new(RecentSet::new(
-        2000,
-        Duration::from_secs(command_cooldown_secs.max(1)),
-    )));
-    builder = builder.on_message(move |ctx: MessageContext| {
+        // ---- handler 3: edits, commands and !rvo ----
+        let anti_delete_c = state.anti_delete_enabled.clone();
+        let started_c = state.started_at.clone();
+        let target_c = state.target_jid.clone();
+        let stats_c = state.stats.clone();
+        let cache_c = state.message_cache.clone();
+        let status_c = state.status_cache.clone();
+        let discord_c = state.discord.clone();
+        let store_c = state.session_store.clone();
+        // Cloned outside the move closure so the loop can rebuild the bot without
+        // moving the owner list out of `main`.
+        let owner_jids_c = owner_jids.clone();
+        let command_max_age = command_max_age_secs;
+        let cooldown = Arc::new(Mutex::new(RecentSet::new(
+            2000,
+            Duration::from_secs(command_cooldown_secs.max(1)),
+        )));
+        builder = builder.on_message(move |ctx: MessageContext| {
         let anti_delete = anti_delete_c.clone();
         let started = started_c.clone();
         let target = target_c.clone();
@@ -1585,7 +1619,7 @@ async fn main() -> Result<()> {
         let cache = cache_c.clone();
         let status = status_c.clone();
         let cooldown = cooldown.clone();
-        let owners = owner_jids.clone();
+        let owners = owner_jids_c.clone();
         let discord = discord_c.clone();
         let store = store_c.clone();
 
@@ -1873,70 +1907,116 @@ async fn main() -> Result<()> {
         }
     });
 
-    let bot = builder.build().await?;
-    info!("Bot ready");
+        let bot = builder.build().await?;
+        info!("Bot ready");
 
-    // Pair as a phone-class companion. WhatsApp (November 2026) no longer
-    // fans view-once media out to web-class linked devices; they get an empty
-    // <unavailable type="view_once"> stub. Android companions still receive
-    // the encrypted media, which is what !rvo needs.
-    if android_companion {
-        let client = bot.client();
-        client
-            .set_client_profile(ClientProfile::android("13"))
-            .await;
-        let already_paired = client.pn().is_some();
-        if !already_paired {
+        // Pair as a phone-class companion. WhatsApp (November 2026) no longer
+        // fans view-once media out to web-class linked devices; they get an empty
+        // <unavailable type="view_once"> stub. Android companions still receive
+        // the encrypted media, which is what !rvo needs.
+        if android_companion {
+            let client = bot.client();
             client
-                .set_device_props(
-                    DevicePropsOverride::new()
-                        .with_os("Android")
-                        .with_platform_type(wa::device_props::PlatformType::ANDROID_PHONE),
-                )
+                .set_client_profile(ClientProfile::android("13"))
                 .await;
-        }
-        if already_paired {
-            info!("Profile: Android 13 (existing session)");
+            let already_paired = client.pn().is_some();
+            if !already_paired {
+                client
+                    .set_device_props(
+                        DevicePropsOverride::new()
+                            .with_os("Android")
+                            .with_platform_type(wa::device_props::PlatformType::ANDROID_PHONE),
+                    )
+                    .await;
+            }
+            if already_paired {
+                info!("Profile: Android 13 (existing session)");
+            } else {
+                info!("Profile: Android 13");
+            }
         } else {
-            info!("Profile: Android 13");
+            info!("Profile: Web");
         }
-    } else {
-        info!("Profile: Web");
-    }
 
-    let mut bot = bot.spawn();
+        let mut bot = bot.spawn();
 
-    // Render sends SIGTERM on deploy/restart; Ctrl+C covers local runs. The
-    // graceful shutdown flushes the client's last protocol state, then the
-    // final snapshot below stores it in Postgres/Neon before exit.
-    let mut session_rejected = false;
-    tokio::select! {
-        outcome = &mut bot => {
-            // A stored session can be invalidated from the phone (unlinked) or
-            // rejected by the server. Keeping it would make every restart load
-            // the same dead device and fail with 401 before pairing. Delete it
-            // so the next start offers a fresh pairing code instead.
-            session_rejected = matches!(
-                &outcome,
-                BotRunOutcome::Completed(RunCompletionReason::AutoReconnectDisabled {
-                    protocol_error: Some(ProtocolTerminalReason::ConnectFailure(reason)),
-                    ..
-                }) if reason.is_logged_out()
-            ) || matches!(
-                &outcome,
-                BotRunOutcome::Completed(RunCompletionReason::AutoReconnectDisabled {
-                    protocol_error: Some(ProtocolTerminalReason::Conflict(
-                        ConflictKind::DeviceRemoved
-                    )),
-                    ..
-                })
-            );
-            info!("Bot stopped: {:?}", outcome);
+        // Render sends SIGTERM on deploy/restart; Ctrl+C covers local runs. The
+        // graceful shutdown flushes the client's last protocol state, then the
+        // final snapshot below stores it in Postgres/Neon before exit.
+        let replaced = tokio::select! {
+            outcome = &mut bot => {
+                // A stored session can be invalidated from the phone (unlinked)
+                // or rejected by the server. Keeping it would make every restart
+                // load the same dead device and fail with 401 before pairing.
+                // Delete it so the next start offers a fresh pairing code.
+                session_rejected = matches!(
+                    &outcome,
+                    BotRunOutcome::Completed(RunCompletionReason::AutoReconnectDisabled {
+                        protocol_error: Some(ProtocolTerminalReason::ConnectFailure(reason)),
+                        ..
+                    }) if reason.is_logged_out()
+                ) || matches!(
+                    &outcome,
+                    BotRunOutcome::Completed(RunCompletionReason::AutoReconnectDisabled {
+                        protocol_error: Some(ProtocolTerminalReason::Conflict(
+                            ConflictKind::DeviceRemoved
+                        )),
+                        ..
+                    })
+                );
+                let replaced = matches!(
+                    &outcome,
+                    BotRunOutcome::Completed(RunCompletionReason::AutoReconnectDisabled {
+                        protocol_error: Some(ProtocolTerminalReason::Conflict(
+                            ConflictKind::Replaced
+                        )),
+                        ..
+                    })
+                );
+                if replaced {
+                    warn!("WhatsApp closed the connection: session replaced");
+                    // Stop the rejected client's background work before the
+                    // retry builds a new client over the same backend.
+                    let report = bot.shutdown().await;
+                    info!("Replaced client stopped: {:?}", report.run);
+                } else {
+                    info!("Bot stopped: {:?}", outcome);
+                }
+                replaced
+            }
+            _ = shutdown_rx.changed() => {
+                info!("Shutting down...");
+                let report = bot.shutdown().await;
+                info!("Shutdown complete: {:?}", report.run);
+                false
+            }
+        };
+
+        if !replaced {
+            break;
         }
-        _ = shutdown_signal() => {
-            info!("Shutting down...");
-            let report = bot.shutdown().await;
-            info!("Shutdown complete: {:?}", report.run);
+
+        // An instance that served for a while is the old deploy: a newer
+        // instance has taken over, so persist this state and exit quietly.
+        if run_started.elapsed() >= CONFLICT_STARTUP_WINDOW {
+            info!("Session taken over by a newer instance; exiting");
+            break;
+        }
+
+        // This instance started during a deploy and reached WhatsApp before
+        // Render stopped the previous one. Keep /health green and wait for the
+        // old socket to disappear; the next build then connects normally.
+        warn!(
+            "Session still held by the previous Render instance; retrying in {}s",
+            CONFLICT_RETRY_WAIT.as_secs()
+        );
+        tokio::select! {
+            _ = tokio::time::sleep(CONFLICT_RETRY_WAIT) => {}
+            _ = shutdown_rx.changed() => {
+                info!("Shutting down while waiting for the previous instance");
+                skip_final_flush = true;
+                break;
+            }
         }
     }
 
@@ -1945,6 +2025,8 @@ async fn main() -> Result<()> {
             Ok(()) => warn!("Session rejected by server; snapshot cleared"),
             Err(e) => error!("Snapshot clear failed: {e}"),
         }
+    } else if skip_final_flush {
+        warn!("Final snapshot skipped: this instance never served the session");
     } else {
         // A Neon compute may need a moment to wake from autosuspend, so give the
         // last snapshot a second attempt before Render's grace period expires.

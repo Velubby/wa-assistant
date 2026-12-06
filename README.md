@@ -354,6 +354,10 @@ Counter kumulatif bersifat monotonik sejak proses dimulai. Field cache,
   `SIGTERM` dan Ctrl+C memicu flush terakhir sebelum keluar.
 - **Satu instance per sesi** — jangan jalankan dua proses dengan `DATABASE_URL`
   yang sama. Keduanya akan berebut koneksi WhatsApp dan saling menimpa snapshot.
+  Deploy zero-downtime Render sempat membuat dua instance hidup bersamaan; build
+  terbaru menahan `/health` tetap 200 dan menunggu 90 detik setelah
+  `conflict=replaced` sebelum menyambung ulang, sehingga instance lama sempat
+  dihentikan lebih dulu.
 - **Nama pengirim** — menggunakan push name WhatsApp. Nama kontak yang tersimpan
   di buku telepon tidak tersedia melalui library.
 - **Newsletter/channel** — diabaikan karena tidak memiliki nilai anti-delete.

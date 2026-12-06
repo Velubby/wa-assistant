@@ -242,6 +242,28 @@ impl PostgresStore {
         self.persist.pool.is_some()
     }
 
+    /// True when the in-memory store holds a registered device backed by a
+    /// saved Postgres snapshot. Pairing handlers are only useful while this is
+    /// false.
+    ///
+    /// A restored snapshot sets the first-flush flag at load time; a fresh
+    /// pairing sets it after the first device snapshot is written. Checking the
+    /// device as well keeps a flush of the pre-pairing device row from making
+    /// this look paired before registration completes.
+    pub async fn has_saved_session(&self) -> bool {
+        if !self.is_persistent() || !self.persist.first_flush_done.load(Ordering::Acquire) {
+            return false;
+        }
+        self.persist
+            .cache
+            .lock()
+            .await
+            .snapshot
+            .device
+            .as_ref()
+            .is_some_and(Device::is_registered)
+    }
+
     async fn begin_write(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.persist.write_gate.lock().await
     }
@@ -1396,6 +1418,7 @@ mod tests {
             .unwrap();
         store.flush_now().await.unwrap();
         assert!(!store.is_persistent());
+        assert!(!store.has_saved_session().await);
     }
 
     #[tokio::test]
