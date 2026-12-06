@@ -9,6 +9,9 @@ Bot anti-delete WhatsApp yang berjalan sebagai binary mandiri.
   snapshots it to Postgres/Neon (`DATABASE_URL`), so the session survives
   restarts without a persistent disk.
 - Logs in with a pairing code when `PAIR_PHONE` is set, otherwise prints a QR code.
+  Code requests are retried with bounded backoff after a failed stage 1,
+  throttling, or a `PairingCodeRefresh`; `feature-not-available`/`forbidden`
+  stop immediately.
 - Caches incoming messages in a bounded in-memory map (500 entries, 7-day TTL,
   true FIFO eviction; edits refresh the entry and its recency).
 - Recognises every WhatsApp message type it receives: text, image, video, audio,
@@ -17,12 +20,15 @@ Bot anti-delete WhatsApp yang berjalan sebagai binary mandiri.
   interactive, reaction, pin, album, and status.
 - Intercepts `ProtocolMessage` `REVOKE` events, ignores revokes by the bot
   itself, looks the original up in the cache, and forwards a copy with a
-  "message deleted" header to `TARGET_JID`.
+  "message deleted" header to `TARGET_JID`. Sends interrupted by a short
+  disconnect wait for the automatic reconnect and retry instead of being
+  counted as permanent failures.
 - Optionally archives deleted media to Discord when `DISCORD_WEBHOOK_URL` is
   set: the bot downloads image/video/audio/document/sticker bytes, uploads them
   to the webhook, and sends only a text notification to WhatsApp. A background
-  worker with a bounded queue and retry handles the upload; failures fall back
-  to the normal WhatsApp forward when `DISCORD_FALLBACK_FORWARD=true`.
+  worker with a bounded queue and retry handles the upload; transient
+  `not_connected` failures are retried after reconnect, and permanent failures
+  fall back to the normal WhatsApp forward when `DISCORD_FALLBACK_FORWARD=true`.
 - Intercepts `MESSAGE_EDIT` events (legacy and secret-encrypted), refreshes the
   cached parent, and sends a before/after notification when anti-delete is on.
 - Serves `GET /health` on `0.0.0.0:$PORT` for monitoring.

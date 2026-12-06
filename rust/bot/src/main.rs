@@ -14,6 +14,9 @@
 // limitations under the License.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,16 +26,17 @@ use serde::Serialize;
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tracing::{debug, error, info, warn};
 use whatsapp_rust::download::{DownloadLimits, DownloadParams};
-use whatsapp_rust::pair_code::PairCodeOptions;
+use whatsapp_rust::pair_code::{PairCodeOptions, PairCodeRejection};
 use whatsapp_rust::prelude::*;
-use whatsapp_rust::send::RevokeType;
-use whatsapp_rust::types::events::UnavailableType;
+use whatsapp_rust::send::{RevokeType, SendError};
+use whatsapp_rust::types::events::{PairingCodeError, UnavailableType};
 use whatsapp_rust::upload::UploadOptions;
 use whatsapp_rust::version::{WA_WEB_VERSION, WA_WEB_VERSION_STR};
 use whatsapp_rust::wacore::download::MediaType;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::ClientProfile;
+use whatsapp_rust::ErrorChainExt;
 
 mod store;
 
@@ -166,6 +170,17 @@ struct Stats {
 /// device. Keeping the placeholder lets a later REVOKE still produce an
 /// anti-delete notification (without the media).
 const VIEW_ONCE_UNAVAILABLE: &str = "view_once_unavailable";
+
+/// How many times an operation interrupted by a transport drop is retried.
+const TRANSIENT_ATTEMPTS: u32 = 3;
+/// How long a retry waits for the auto-reconnect loop to restore the session.
+const RECONNECT_WAIT: Duration = Duration::from_secs(120);
+/// Pairing-code retry budget per process, and the delays between attempts.
+const PAIR_MAX_ATTEMPTS: u32 = 4;
+const PAIR_RETRY_DELAY: Duration = Duration::from_secs(5);
+const PAIR_RETRY_THROTTLED: Duration = Duration::from_secs(60);
+const PAIR_RETRY_SERVER: Duration = Duration::from_secs(30);
+const PAIR_SOCKET_WAIT: Duration = Duration::from_secs(60);
 
 struct MessageCache {
     messages: HashMap<String, CachedMessage>,
@@ -748,6 +763,148 @@ fn parse_wa_version(raw: &str) -> Option<(u32, u32, u32)> {
     Some((primary, secondary, tertiary))
 }
 
+/// Whether a failure was the transport going away instead of an operation
+/// being refused. The client's run loop reconnects on its own, so these are
+/// worth retrying rather than reporting as permanent failures.
+fn is_transient_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.is_transport_unavailable()
+}
+
+/// Waits for the reconnect loop to restore a usable session. Returns false
+/// when the wait times out; the caller keeps the original error.
+async fn wait_for_reconnect(client: &Client, attempt: u32) -> bool {
+    if attempt > 1 {
+        tokio::time::sleep(Duration::from_secs(u64::from(attempt - 1) * 5)).await;
+    }
+    match client.wait_for_session_ready(RECONNECT_WAIT).await {
+        Ok(()) => {
+            info!("Connection restored; retrying interrupted operation");
+            true
+        }
+        Err(error) => {
+            warn!(
+                "Reconnect wait timed out after {}s: {error}",
+                RECONNECT_WAIT.as_secs()
+            );
+            false
+        }
+    }
+}
+
+/// Boxed send future so a retry loop can call `send_message`/`forward_message`
+/// without naming their opaque return types.
+type SendFuture = Pin<Box<dyn Future<Output = std::result::Result<(), SendError>> + Send>>;
+
+/// Runs a send operation, retrying it after the client reconnects when the
+/// only thing that failed was the transport. `operation` must clone what it
+/// needs so every attempt owns a fresh request.
+async fn send_with_reconnect<F>(client: &Arc<Client>, label: &str, mut operation: F) -> Result<()>
+where
+    F: FnMut() -> SendFuture,
+{
+    for attempt in 1..=TRANSIENT_ATTEMPTS {
+        match operation().await {
+            Ok(()) => return Ok(()),
+            Err(error) if is_transient_error(&error) && attempt < TRANSIENT_ATTEMPTS => {
+                warn!(
+                    "{label} interrupted by disconnect (attempt {attempt}/{TRANSIENT_ATTEMPTS}); waiting for reconnect"
+                );
+                if !wait_for_reconnect(client, attempt).await {
+                    return Err(error.into());
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    unreachable!("the retry loop returns on every path")
+}
+
+/// Decides how long to wait before requesting a replacement pair code.
+/// `None` means the server's refusal is final, so retrying would only spend
+/// the per-number budget.
+fn pair_retry_delay(error: &PairingCodeError) -> Option<Duration> {
+    match error.rejection {
+        Some(PairCodeRejection::FeatureNotAvailable) | Some(PairCodeRejection::Forbidden) => None,
+        _ => Some(error.backoff.unwrap_or_else(|| match error.rejection {
+            Some(rejection) if rejection.is_throttled() => PAIR_RETRY_THROTTLED,
+            Some(PairCodeRejection::InternalServerError) => PAIR_RETRY_SERVER,
+            _ => PAIR_RETRY_DELAY,
+        })),
+    }
+}
+
+/// Schedules a replacement code after a failed request. The library suppresses
+/// this event for a request that lost the flow to another caller, so only
+/// failures that actually ended the flow arrive here.
+fn schedule_pair_retry(
+    error: PairingCodeError,
+    client: Arc<Client>,
+    options: PairCodeOptions,
+    failures: Arc<AtomicU32>,
+    queued: Arc<AtomicBool>,
+) {
+    if client.is_logged_in() {
+        return;
+    }
+    let Some(delay) = pair_retry_delay(&error) else {
+        error!("Pairing code refused permanently: {}", error.error);
+        if error.rejection == Some(PairCodeRejection::FeatureNotAvailable) {
+            error!("Phone-number linking is disabled for this account; use QR instead");
+        }
+        return;
+    };
+    let attempt = failures.fetch_add(1, Ordering::Relaxed) + 1;
+    if attempt > PAIR_MAX_ATTEMPTS {
+        error!(
+            "Pairing code failed {attempt} times; giving up until the next restart ({})",
+            error.error
+        );
+        return;
+    }
+    warn!(
+        "Pairing code request failed (attempt {attempt}/{PAIR_MAX_ATTEMPTS}): {}; retrying in {}s",
+        error.error,
+        delay.as_secs()
+    );
+    queue_pair_request(client, options, queued, delay);
+}
+
+/// Spawns one code request. The guard keeps error/refresh handlers from
+/// stacking requests; it is released before `pair_with_code` so the event that
+/// call dispatches can queue the next attempt.
+fn queue_pair_request(
+    client: Arc<Client>,
+    options: PairCodeOptions,
+    queued: Arc<AtomicBool>,
+    delay: Duration,
+) {
+    if queued.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tokio::spawn(async move {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        if client.is_logged_in() {
+            queued.store(false, Ordering::SeqCst);
+            return;
+        }
+        // A reconnect may still be in backoff. Waiting here avoids spending
+        // retry attempts on a socket that is not there yet.
+        if let Err(error) = client.wait_for_socket_ready(PAIR_SOCKET_WAIT).await {
+            warn!("Pairing code retry is waiting for a connection: {error}");
+        }
+        queued.store(false, Ordering::SeqCst);
+        if client.is_logged_in() {
+            return;
+        }
+        debug!("Requesting a replacement pairing code");
+        if let Err(error) = client.pair_with_code(options).await {
+            debug!("Pairing code retry failed: {error}");
+        }
+    });
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -1000,16 +1157,53 @@ async fn main() -> Result<()> {
 
     if let Some(phone) = pair_phone {
         info!("Waiting for pairing code...");
+        let pair_options = PairCodeOptions {
+            phone_number: phone,
+            ..Default::default()
+        };
+        // The library's `with_pair_code` task is one-shot: it requests a code
+        // once and never retries. A short network flap at startup (common on
+        // Render) would leave the bot unpaired until the next manual restart.
+        // These handlers turn the error/refresh events into bounded retries.
+        let pair_failures = Arc::new(AtomicU32::new(0));
+        let pair_queued = Arc::new(AtomicBool::new(false));
+
+        let issued_failures = pair_failures.clone();
+        let error_client_options = pair_options.clone();
+        let error_failures = pair_failures.clone();
+        let error_queued = pair_queued.clone();
+        let refresh_options = pair_options.clone();
+        let refresh_queued = pair_queued.clone();
+
         builder = builder
-            .with_pair_code(PairCodeOptions {
-                phone_number: phone,
-                ..Default::default()
+            .with_pair_code(pair_options)
+            .on_pair_code(move |code, timeout| {
+                let failures = issued_failures.clone();
+                async move {
+                    failures.store(0, Ordering::Relaxed);
+                    println!("Pairing code: {} (valid for {}s)", code, timeout.as_secs());
+                }
             })
-            .on_pair_code(|code, timeout| async move {
-                println!("Pairing code: {} (valid for {}s)", code, timeout.as_secs());
+            .on_pair_code_error(move |err, client| {
+                let options = error_client_options.clone();
+                let failures = error_failures.clone();
+                let queued = error_queued.clone();
+                async move {
+                    schedule_pair_retry(err, client, options, failures, queued);
+                }
             })
-            .on_pair_code_error(|err, _client| async move {
-                warn!("Pairing code failed: {}", err.error);
+            .on_pair_code_refresh(move |force_manual, client| {
+                let options = refresh_options.clone();
+                let queued = refresh_queued.clone();
+                async move {
+                    if client.is_logged_in() {
+                        return;
+                    }
+                    warn!(
+                        "Pairing code expired or was refused (force_manual={force_manual}); requesting a replacement"
+                    );
+                    queue_pair_request(client, options, queued, Duration::from_secs(1));
+                }
             });
     } else {
         info!("PAIR_PHONE empty or invalid; falling back to QR");
@@ -2815,7 +3009,28 @@ async fn discord_worker(
     stats: Arc<Mutex<Stats>>,
 ) {
     while let Some(job) = rx.recv().await {
-        match archive_to_discord(&job, &config).await {
+        let mut attempt = 0u32;
+        // A revoke often arrives just as the socket drops. Keep the media and
+        // retry after the auto-reconnect instead of downgrading to a text
+        // fallback that loses the attachment.
+        let outcome = loop {
+            attempt += 1;
+            match archive_to_discord(&job, &config).await {
+                Err(ArchiveFailure::Failed(error))
+                    if is_transient_error(error.as_ref()) && attempt < TRANSIENT_ATTEMPTS =>
+                {
+                    warn!(
+                        "Discord: archive {} interrupted by disconnect (attempt {attempt}/{TRANSIENT_ATTEMPTS})",
+                        job.cached.id
+                    );
+                    if !wait_for_reconnect(&job.client, attempt).await {
+                        break Err(ArchiveFailure::Failed(error));
+                    }
+                }
+                other => break other,
+            }
+        };
+        match outcome {
             Ok(()) => {
                 stats.lock().await.discord_archived += 1;
                 info!(
@@ -2876,11 +3091,9 @@ async fn archive_to_discord(
         config.max_file_bytes.saturating_add(64 * 1024),
         config.max_file_bytes,
     );
-    let bytes = job
-        .client
-        .download(&params, limits)
-        .await
-        .map_err(|e| ArchiveFailure::Failed(anyhow::anyhow!("media download failed: {e}")))?;
+    let bytes = job.client.download(&params, limits).await.map_err(|e| {
+        ArchiveFailure::Failed(anyhow::Error::new(e).context("media download failed"))
+    })?;
 
     if bytes.len() as u64 > config.max_file_bytes {
         return Err(ArchiveFailure::TooLarge {
@@ -2907,24 +3120,34 @@ async fn fallback_after_failure(
     } else {
         "Media tidak diteruskan (DISCORD_FALLBACK_FORWARD=false)."
     };
-    let mut warning = wa::Message::default();
-    warning.conversation = Some(truncate_text(
+    let warning_text = truncate_text(
         &format!("⚠️ *Arsip Discord gagal*\n{reason}\n{action}"),
         700,
-    ));
-    if let Err(e) = job
-        .client
-        .send_message(job.destination.clone(), warning)
-        .await
+    );
+    if let Err(e) = send_with_reconnect(&job.client, "Discord warning", || {
+        let client = job.client.clone();
+        let destination = job.destination.clone();
+        let text = warning_text.clone();
+        Box::pin(async move { client.send_text(destination, text).await.map(|_| ()) })
+    })
+    .await
     {
         warn!("Discord warning failed {}: {e}", job.cached.id);
         stats.lock().await.send_failures += 1;
     }
     if config.fallback_forward {
-        if let Err(e) = job
-            .client
-            .forward_message(job.destination.clone(), job.cached.message.as_ref())
-            .await
+        if let Err(e) = send_with_reconnect(&job.client, "Discord fallback forward", || {
+            let client = job.client.clone();
+            let destination = job.destination.clone();
+            let message = job.cached.message.clone();
+            Box::pin(async move {
+                client
+                    .forward_message(destination, message.as_ref())
+                    .await
+                    .map(|_| ())
+            })
+        })
+        .await
         {
             warn!("Discord: fallback forward {} failed: {e}", job.cached.id);
             stats.lock().await.send_failures += 1;
@@ -3064,10 +3287,13 @@ async fn send_archive_notification(
     }
     text.push_str("📦 Arsip: Discord");
 
-    let mut out = wa::Message::default();
-    out.conversation = Some(text);
-    client.send_message(target.clone(), out).await?;
-    Ok(())
+    send_with_reconnect(client, "Discord archive notice", || {
+        let client = client.clone();
+        let target = target.clone();
+        let text = text.clone();
+        Box::pin(async move { client.send_text(target, text).await.map(|_| ()) })
+    })
+    .await
 }
 
 /// Follows device-sent, ephemeral, caption and edit envelopes plus every
@@ -3156,6 +3382,23 @@ fn view_once_media(msg: &wa::Message) -> Option<&wa::Message> {
     is_media.then_some(base)
 }
 
+/// Classifies what `!rvo` found in the cache, so the log distinguishes real
+/// media from a withheld placeholder or an entry lost to eviction/restart.
+fn view_once_cache_state(entry: Option<&CachedMessage>) -> &'static str {
+    match entry {
+        None => "miss",
+        Some(entry) if entry.msg_type == VIEW_ONCE_UNAVAILABLE => "placeholder",
+        Some(entry) => {
+            let (base, _) = unwrap_view_once(entry.message.as_ref());
+            if extract_media_info(base).is_some() {
+                "hit"
+            } else {
+                "incomplete"
+            }
+        }
+    }
+}
+
 /// !rvo — reveal a quoted view-once media by downloading it with its original
 /// CDN metadata and re-uploading it under a fresh key we own.
 ///
@@ -3185,10 +3428,12 @@ async fn handle_rvo(
     // may strip view-once metadata from the quoted copy, while the cached
     // original still carries the media key and CDN path. The cache is only a
     // fallback, never a reason to reveal a regular (non view-once) message.
-    let cached = match stanza_id {
-        Some(id) => cache.lock().await.peek(id).map(|cached| cached.message),
+    let cached_entry = match stanza_id {
+        Some(id) => cache.lock().await.peek(id),
         None => None,
     };
+    let cache_state = view_once_cache_state(cached_entry.as_ref());
+    let cached = cached_entry.map(|cached| cached.message);
     let cache_used = cached
         .as_deref()
         .is_some_and(|msg| view_once_media(msg).is_some());
@@ -3203,18 +3448,17 @@ async fn handle_rvo(
 
     let Some(base) = view_once_media(source.as_ref()) else {
         warn!(
-            "RVO: not view-once (stanza={:?}, quoted={}, cache={})",
+            "RVO: no view-once media (stanza={:?}, quoted={}, cache={cache_state})",
             stanza_id,
-            quoted.is_some(),
-            cache_used
+            quoted.is_some()
         );
         anyhow::bail!("the replied message is not supported view-once media");
     };
 
     let Some(media) = extract_media_info(base) else {
         warn!(
-            "RVO: missing metadata (stanza={:?}, cache={})",
-            stanza_id, cache_used
+            "RVO: view-once metadata incomplete (stanza={:?}, cache={cache_state})",
+            stanza_id
         );
         anyhow::bail!("media metadata incomplete");
     };
@@ -3288,7 +3532,13 @@ async fn handle_rvo(
             None => anyhow::bail!("bot number unknown; media not sent"),
         },
     };
-    ctx.client.send_message(destination, out).await?;
+    send_with_reconnect(&ctx.client, "RVO media", || {
+        let client = Arc::clone(&ctx.client);
+        let destination = destination.clone();
+        let message = out.clone();
+        Box::pin(async move { client.send_message(destination, message).await.map(|_| ()) })
+    })
+    .await?;
     Ok(())
 }
 
@@ -3298,33 +3548,58 @@ async fn send_cached_message(
     cached: &CachedMessage,
     header: &str,
 ) -> Result<()> {
-    let proto = cached.message.as_ref();
-
     if is_forwardable_type(&cached.msg_type) {
         // Header bubble, then the relayed payload (forward keeps the CDN blob
         // and any interactive/structured fields WhatsApp included).
-        let mut notice = wa::Message::default();
-        notice.conversation = Some(header.to_string());
-        let _ = client.send_message(target, notice).await?;
+        let header_text = header.to_string();
+        send_with_reconnect(client, "Anti-delete header", || {
+            let client = Arc::clone(client);
+            let target = target.clone();
+            let text = header_text.clone();
+            Box::pin(async move { client.send_text(target, text).await.map(|_| ()) })
+        })
+        .await?;
 
-        if let Err(e) = client.forward_message(target, proto).await {
+        if let Err(e) = send_with_reconnect(client, "Anti-delete forward", || {
+            let client = Arc::clone(client);
+            let target = target.clone();
+            let message = cached.message.clone();
+            Box::pin(async move {
+                client
+                    .forward_message(target, message.as_ref())
+                    .await
+                    .map(|_| ())
+            })
+        })
+        .await
+        {
             warn!("Forward failed {}: {e}", cached.msg_type);
-            let mut fallback = wa::Message::default();
-            fallback.conversation = Some(format!(
+            let fallback_text = format!(
                 "⚠️ {} gagal diteruskan.",
                 message_type_label(&cached.msg_type)
-            ));
-            let _ = client.send_message(target, fallback).await?;
+            );
+            send_with_reconnect(client, "Anti-delete fallback", || {
+                let client = Arc::clone(client);
+                let target = target.clone();
+                let text = fallback_text.clone();
+                Box::pin(async move { client.send_text(target, text).await.map(|_| ()) })
+            })
+            .await?;
         }
     } else {
         // Single bubble: header + original text. No separate header bubble.
-        let mut out = wa::Message::default();
-        out.conversation = Some(format!(
+        let text = format!(
             "{}💬 {}",
             header,
             display_body(&cached.msg_type, &cached.body)
-        ));
-        let _ = client.send_message(target, out).await?;
+        );
+        send_with_reconnect(client, "Anti-delete text", || {
+            let client = Arc::clone(client);
+            let target = target.clone();
+            let text = text.clone();
+            Box::pin(async move { client.send_text(target, text).await.map(|_| ()) })
+        })
+        .await?;
     }
 
     Ok(())
@@ -3510,6 +3785,41 @@ mod tests {
         cache.purge_expired(current_timestamp());
         assert_eq!(cache.len(), 0);
         assert!(!cache.order.iter().any(|id| id == "a"));
+    }
+
+    #[test]
+    fn transport_failures_are_retryable() {
+        assert!(is_transient_error(
+            &whatsapp_rust::ClientError::NotConnected
+        ));
+        assert!(!is_transient_error(
+            &whatsapp_rust::ClientError::NotLoggedIn
+        ));
+    }
+
+    #[test]
+    fn view_once_cache_state_distinguishes_real_media_from_stubs() {
+        assert_eq!(view_once_cache_state(None), "miss");
+
+        let mut placeholder = cached("p", "view once unavailable");
+        placeholder.msg_type = VIEW_ONCE_UNAVAILABLE.to_string();
+        assert_eq!(view_once_cache_state(Some(&placeholder)), "placeholder");
+
+        let incomplete = cached("i", "no media");
+        assert_eq!(view_once_cache_state(Some(&incomplete)), "incomplete");
+
+        let media = CachedMessage {
+            id: "h".to_string(),
+            from: jid("120363000000000000@g.us"),
+            sender: jid("628111@s.whatsapp.net"),
+            sender_name: "Tester".to_string(),
+            body: String::new(),
+            msg_type: "image".to_string(),
+            message: Arc::new(wrapped_view_once(image_message(), 2)),
+            timestamp: 1_700_000_000,
+            cached_at: current_timestamp(),
+        };
+        assert_eq!(view_once_cache_state(Some(&media)), "hit");
     }
 
     #[test]
